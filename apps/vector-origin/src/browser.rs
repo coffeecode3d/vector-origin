@@ -213,6 +213,12 @@ pub struct Browser {
     keyboard: Keyboard,
     /// The page has the whole screen, without the bar.
     fullscreen: bool,
+    /// A page has gone fullscreen since this window opened: the window's own
+    /// viewport height is frozen to the phone screen's from then on.
+    ever_fullscreen: bool,
+    /// The phone window's viewport height before any fullscreen transition.
+    phone_viewport_height: f32,
+    growth_noticed: bool,
     /// The window has room for what `wide` puts in it.
     pub(crate) wide: bool,
     /// Its pages are a phone's.
@@ -363,6 +369,9 @@ impl Browser {
             look,
             keyboard,
             fullscreen: false,
+            ever_fullscreen: false,
+            phone_viewport_height: 0.0,
+            growth_noticed: false,
             wide: Self::is_wide(window),
             phone: is_phone(),
             font,
@@ -807,6 +816,9 @@ impl Browser {
                 }
             },
             Event::Fullscreen(on) => {
+                if on {
+                    self.ever_fullscreen = true;
+                }
                 if self.fullscreen != on {
                     self.fullscreen = on;
                     self.reset_bar();
@@ -2163,7 +2175,14 @@ impl Browser {
         } else {
             (self.status_top * zoom).round() as i32
         };
-        let bottom = f32::from(size.height) - self.keyboard.over_page();
+        let mut height = f32::from(size.height);
+        if self.phone
+            && self.ever_fullscreen
+            && self.phone_viewport_height > 0.0
+        {
+            height = height.min(self.phone_viewport_height);
+        }
+        let bottom = height - self.keyboard.over_page();
         let bottom = (bottom * zoom).round() as i32;
         Rect {
             x: 0,
@@ -2817,6 +2836,27 @@ impl Browser {
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.wide = Self::is_wide(window);
+        let raw_height = f32::from(window.viewport_size().height);
+        if self.phone && self.phone_viewport_height <= 0.0 && raw_height > 0.0 {
+            self.phone_viewport_height = raw_height;
+        } else if self.phone
+            && !self.ever_fullscreen
+            && raw_height > self.phone_viewport_height
+        {
+            self.phone_viewport_height = raw_height;
+        }
+        if self.phone
+            && self.ever_fullscreen
+            && self.phone_viewport_height > 0.0
+            && raw_height > self.phone_viewport_height + 1.0
+            && !self.growth_noticed
+        {
+            self.growth_noticed = true;
+            eprintln!(
+                "vector-origin: phone window grew from {} to {} logical px; keeping page on screen",
+                self.phone_viewport_height, raw_height
+            );
+        }
         self.across = window.viewport_size().width.into();
         self.advance_tray(window);
         self.advance_sheet(window, cx);

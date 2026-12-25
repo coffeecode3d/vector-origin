@@ -117,7 +117,10 @@ browsers, which run smoothly on the same phone.
   to the full rect, so Chromium's viewport stays exact on entry and exit
   (previously a fullscreen session could leave the viewport taller than its
   display rect, scaling every page, cutting tops and causing constant scroll
-  lag). Hardware Back/Escape leaves fullscreen.
+  lag). Hardware Back/Escape leaves fullscreen. On phones the page also
+  remembers the pre-fullscreen window viewport height and clamps any
+  post-fullscreen window-height growth to it, so a compositor configure quirk
+  can never enlarge the page past the screen again.
 - Verified live on the Pixel 7 Pro: loading `https://example.org/`, tapping
   its Learn More link to iana.org with the address bar following, opening a
   new tab from the tabs grid, loading Wikipedia from a suggestion, tab
