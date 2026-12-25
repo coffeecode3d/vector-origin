@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""check ENGINE: runs the assembled Brave Origin for this machine and makes
+sure it is the release RELEASE names and starts cleanly."""
+import subprocess
+import sys
+from pathlib import Path
+
+ours = Path(__file__).resolve().parent
+engine = Path(sys.argv[1]).resolve()
+
+release = {}
+for line in (ours / "RELEASE").read_text().splitlines():
+    if "=" in line:
+        key, value = line.split("=", 1)
+        release[key] = value
+
+program = engine / "brave-origin"
+if not program.is_file():
+    raise SystemExit(f"{program} is missing")
+
+try:
+    result = subprocess.run(
+        [str(program), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+except Exception as error:
+    raise SystemExit(f"{program} did not run: {error}")
+if result.returncode != 0:
+    raise SystemExit(
+        f"{program} --version left with {result.returncode}: "
+        f"{(result.stderr or result.stdout).strip()}"
+    )
+output = (result.stdout + result.stderr).strip()
+version = sys.argv[2] if len(sys.argv) > 2 else release.get("version", "")
+if version and version not in output:
+    raise SystemExit(
+        f"{program} reports {output!r}, expected Brave Origin release {version}"
+    )
+print(output)

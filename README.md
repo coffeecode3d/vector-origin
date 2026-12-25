@@ -84,16 +84,28 @@ browsers, which run smoothly on the same phone.
   that catches a post-fling touch (GPUI emits its opening `Started` with a
   zero delta) now starts the swipe instead of being ignored, so closing one
   tab no longer blocks the next until the grid is reopened.
-- **Engine updates**: a root systemd timer
-  (`tools/vector-origin-engine-update.timer`, installed with
-  `tools/install-engine-updater.sh`) checks Brave Origin's latest GitHub
-  release every six hours and at boot, verifies its SHA-256, and installs it
-  to `/opt/vector-origin-engine/<version>` with a setuid `chrome-sandbox` and
-  an atomic `current` symlink. The app compares that managed engine with the
-  system `brave-origin-bin` package at launch and runs whichever reports the
-  newer version (Settings/About shows the chosen version), so browser-engine
-  security releases arrive without rebuilding Vector Origin. Installed and
-  verified on the phone: it moved from 1.101.63 to 1.101.68 automatically.
+- **Engine updates (Vector5-style)**: `apps/vector-origin/brave-origin/`
+  mirrors Vector5's `firefox/` setup:
+  - `RELEASE` pins the Brave Origin version and both SHA-256s.
+  - `update [VERSION]` asks GitHub for Brave's newest release, downloads and
+    verifies both aarch64/x86_64 zips, runs `assemble` (permissions/sandbox),
+    runs `check` on the host architecture, and writes `RELEASE`.
+  - `.github/workflows/update-brave-origin.yml` runs it every six hours: a
+    same-series fix commits `RELEASE` itself, a new series opens an issue to
+    try on a phone first, matching Vector5's `update-firefox` workflow.
+  - `apps/vector-origin/packaging/PKGBUILD` and `install` bundle the pinned
+    Brave Origin under `/usr/lib/vector-origin/brave-origin`, and
+    `brave_program()` runs the engine beside the binary, like Vector5's
+    `firefox/firefox`.
+  - Verified: running `brave-origin/update` on the phone moved `RELEASE`
+    from 1.101.63 to 1.101.68 with both checksums, and the staging package
+    install produced `/usr/lib/vector-origin/{vector-origin,brave-origin/}`.
+  - On this phone, until packages are published through the Phonewave/CI
+    pipeline, the fallback root timer (`tools/vector-origin-engine-update.timer`)
+    remains installed and manages the same Brave Origin 1.101.68 under
+    `/opt/vector-origin-engine`; the app prefers a bundled engine when one is
+    beside it, otherwise it compares the managed engine with the system
+    `brave-origin-bin` package and runs whichever reports the newer version.
 - **Small performance pass**: the fit-detection script no longer polls every
   video/canvas every 400 ms on busy pages (bounded checks while loading, then
   a low-frequency capped scan), removing steady layout reads while scrolling

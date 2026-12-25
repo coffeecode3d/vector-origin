@@ -1,0 +1,68 @@
+name: Update the browser's Brave Origin
+run-name: Look for a new Brave Origin
+
+# Vector Origin runs Brave Origin's own release, so a new one is a line in
+# apps/vector-origin/brave-origin/RELEASE. One that only fixes the version we
+# have goes to main by itself, once it was assembled and checked, and the
+# package is built and published. A new version line may have changed more
+# than that shows: it gets an issue, and is tried by hand with
+# apps/vector-origin/brave-origin/update.
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+
+concurrency:
+  group: vector-origin-update-brave-origin
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Take a new Brave Origin
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install what Brave Origin links to
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet libgtk-3-0t64 libasound2t64 libxss1 libnss3
+
+      - name: Take it, or ask for it to be tried
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=apps/vector-origin/brave-origin/RELEASE
+          before=$(. "$release"; echo "$version")
+          apps/vector-origin/brave-origin/update
+          after=$(. "$release"; echo "$version")
+          [ "$before" != "$after" ] || exit 0
+
+          if [ "${before%.*}" != "${after%.*}" ]; then
+            title="Vector Origin: try Brave Origin ${after%.*}"
+            open=$(gh issue list --state open --search "in:title \"$title\"" \
+              --json number --jq length)
+            [ "$open" != 0 ] || gh issue create --title "$title" --body \
+              "Brave Origin $after is out and the browser has $before. It unpacks and checks cleanly. Try it on a phone with \`apps/vector-origin/brave-origin/update\`, then commit \`RELEASE\`."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --quiet --message "Vector Origin: Brave Origin $after" -- "$release"
+          git push --quiet origin HEAD:main
+          # A push with this token starts no other workflow.
+          if [ -f .github/workflows/publish-phone-apps.yml ]; then
+            gh workflow run publish-phone-apps.yml --ref main
+          fi

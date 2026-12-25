@@ -514,6 +514,14 @@ fn brave_program() -> io::Result<EngineBinary> {
     let mut candidates = Vec::new();
     if let Some(program) = std::env::var_os("VECTOR_ORIGIN_BRAVE") {
         candidates.push(PathBuf::from(program));
+    } else if let Some(bundled) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("brave-origin/brave-origin")))
+        .filter(|program| program.exists())
+    {
+        // A packaged Vector Origin runs the engine beside it, as Vector5 did
+        // with its Firefox.
+        candidates.push(bundled);
     } else {
         candidates.push(PathBuf::from("/opt/vector-origin-engine/current/brave-origin"));
         candidates.push(PathBuf::from("/usr/bin/brave-origin"));
