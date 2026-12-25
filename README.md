@@ -131,8 +131,9 @@ browsers, which run smoothly on the same phone.
     followed by the publish workflow from the update workflow. The GPUI fork
     (`coffeecode3d/gpui`, branch `vector-origin`) is cloned beside the build
     where `apps/vector-origin/Cargo.toml`'s relative path expects it.
-  - The package's `pkgver` is `0.6.0.<Brave Origin version>`, so a new engine
-    release publishes a newer package that `pacman -Syu` picks up. The app
+  - The package's `pkgver` is `0.6.0.<Brave Origin version>`, and CI uses the
+    workflow run number as `pkgrel`, so every publish (a new engine release or
+    an app change) is a newer package that `pacman -Syu` picks up. The app
     prefers the bundled engine beside its binary and otherwise falls back to
     the managed `/opt/vector-origin-engine` or system `brave-origin-bin`.
 - **Small performance pass**: the fit-detection script no longer polls every

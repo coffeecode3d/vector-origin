@@ -132,7 +132,10 @@ def main():
             key, value = line.split("=", 1)
             release[key.strip()] = value.strip()
     version = release["version"]
-    pkgver = f"0.6.0.{version}-1"
+    pkgrel = os.environ.get("PKGREL", "1")
+    if not pkgrel.isdigit():
+        raise SystemExit(f"PKGREL must be a number: {pkgrel!r}")
+    pkgver = f"0.6.0.{version}-{pkgrel}"
     pkgfilename = f"{PKGNAME}-{pkgver}-{arch}.pkg.tar.zst"
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
     packager = os.environ.get("PACKAGER", "Vector Origin <vector-origin@users.noreply.github.com>")

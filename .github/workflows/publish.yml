@@ -82,6 +82,9 @@ jobs:
       - name: Pack the package and repository database
         env:
           ARCH: ${{ matrix.arch }}
+          # Every publish gets a newer package version, even if the app or
+          # engine did not change version, so pacman -Syu can pick it up.
+          PKGREL: ${{ github.run_number }}
         run: tools/build-package "$ARCH" target/release/vector-origin /tmp/brave-origin.zip /tmp/repo
 
       - name: Publish to the pacman repository release
