@@ -73,8 +73,6 @@ const HANDOVER: Duration = Duration::from_millis(120);
 
 /// How far the bar goes for a page that is scrolled on, which takes its place.
 const BAR: f32 = INSET + GROUP_HEIGHT + INSET;
-/// The bar goes once the page has grown by that much, or after this long.
-const GROWS_WITHIN: Duration = Duration::from_millis(120);
 /// How opaque a sheet over the page is while there is nothing blurred to show
 /// through it, and how long that takes to come.
 pub(crate) const UNFROSTED: f32 = 0.97;
@@ -181,14 +179,9 @@ pub struct Browser {
     pub(crate) shuffle: Option<Shuffle>,
     /// A tab card being swiped sideways in the tabs grid.
     pub(crate) swipe: Option<CardSwipe>,
-    /// The input top strip last given to the page.
-    page_input_top: f32,
     page_input_blocked: bool,
     /// How far the bar went for the page: 0 it is there, 1 it is gone.
     away: Spring,
-    /// The page has the bar's room too, which is over the window's edge until
-    /// the bar went.
-    grown: bool,
     /// What is said at the bottom, and what takes it away.
     notice: Option<(AnyWindowHandle, Act)>,
     notice_goes: Task<()>,
@@ -364,11 +357,9 @@ impl Browser {
             arrived: look.tween(0),
             shuffle: None,
             swipe: None,
-            page_input_top: -1.0,
             page_input_blocked: false,
             away: look.spring(springs::SETTLE, 0.0),
             dialog: look.spring(springs::SETTLE, 0.0),
-            grown: false,
             look,
             keyboard,
             fullscreen: false,
@@ -719,12 +710,21 @@ impl Browser {
                 }
                 return;
             }
-            Event::Grown(tab) => {
-                if tab == self.current && self.grown {
-                    self.bar_goes(cx);
+            Event::Fit { tab, fit } => {
+                if let Some(at) = self.tab_mut(tab)
+                    && at.fit != fit
+                {
+                    at.fit = fit;
+                    if tab == self.current {
+                        if fit {
+                            self.reset_bar();
+                        }
+                        cx.notify();
+                    }
                 }
                 return;
             }
+            Event::Grown(_) => return,
             Event::Shown(tab) => {
                 if self.wait == Wait::Shown {
                     self.seen(tab);
@@ -1605,65 +1605,49 @@ impl Browser {
         if !away {
             if self.away.target() != 0.0 {
                 self.away.set_target(0.0, Instant::now());
-            } else if self.away.at_rest() {
-                // It was only about to go.
-                self.grown = false;
+                cx.notify();
             }
-            return cx.notify();
+            return;
         }
         let still = self.hero.is_none() && self.slide.is_none();
         let free = self.find.is_none() && self.sheet.is_none() && self.tray.is_none();
-        let page = self.view == View::Page && self.wait == Wait::Nothing;
+        let fit = self.tab(self.current).is_some_and(|tab| tab.fit);
+        let page = self.view == View::Page && self.wait == Wait::Nothing && !fit;
         let whole = self.wide || self.fullscreen || self.keyboard.to > 0.0;
         if !(still && free && page) || whole || self.away.target() == 1.0 {
             return;
         }
-        if self.grown {
-            // It is on its way back, and the page still has its room.
-            return self.bar_goes(cx);
-        }
-        self.grown = true;
+        self.away.set_target(1.0, Instant::now());
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(GROWS_WITHIN).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.grown && view.away.at_rest() {
-                    view.bar_goes(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn bar_goes(&mut self, cx: &mut Context<Self>) {
-        if self.view == View::Page && self.away.target() != 1.0 {
-            self.away.set_target(1.0, Instant::now());
-            cx.notify();
-        }
     }
 
     /// Puts the bar where it belongs, at once.
     fn reset_bar(&mut self) {
         self.away = self.look.spring(springs::SETTLE, 0.0);
-        self.grown = false;
+        if let Some(page) = &mut self.page {
+            page.shift(0);
+        }
     }
 
-    /// Moves the bar on, and the page under it with it. The page is laid out
-    /// anew only once each way: it is as high as it will be before the bar
-    /// goes, and until the bar is back.
+    /// Moves the bar on, and the page under it with it: the page surface is
+    /// shifted as a whole, never resized, so Chromium does not reflow or
+    /// repaint the page when the bar comes and goes.
     fn advance_bar(&mut self, window: &mut Window) {
-        if self.wide && self.grown {
+        if self.wide {
             self.reset_bar();
         }
         if self.away.at_rest() && self.away.value() == 0.0 {
+            if let Some(page) = &mut self.page {
+                page.shift(0);
+            }
             return;
         }
         self.away.advance(Instant::now());
         motion::drive(window, !self.away.at_rest());
-        if self.away.at_rest() && self.away.target() == 0.0 {
-            self.grown = false;
+        let shift = self.bar_shift();
+        if let Some(page) = &mut self.page {
+            page.shift(shift);
         }
-        let _ = self.bar_shift();
     }
 
     /// How far up the page is for the bar that went, in the screen's units:
@@ -2149,20 +2133,33 @@ impl Browser {
         self.status_top + INSET + self.strip() + GROUP_HEIGHT + INSET
     }
 
-    /// Where the page goes: from under the status bar all the way down, so
-    /// pages lay out and play at their full height with our bar over them and
-    /// nothing resizes as the bar slides away.
+    /// Where the page goes: below the bar and as tall as the screen from the
+    /// status bar down, so the page viewport never changes size when the bar
+    /// hides. When the bar is up its bottom sits under the screen edge; as the
+    /// bar slides away the whole surface shifts up with it (see `advance_bar`).
     fn page_rect(&self, window: &Window) -> Rect {
         let zoom = gpui::app_zoom();
         let size = window.viewport_size();
-        let top = if self.fullscreen { 0.0 } else { self.status_top };
-        let top = (top * zoom).round() as i32;
+        let top = if self.fullscreen {
+            0
+        } else {
+            (self.page_top() * zoom).round() as i32
+        };
+        let fit = self.tab(self.current).is_some_and(|tab| tab.fit);
+        let base = if self.fullscreen {
+            0
+        } else if fit {
+            top
+        } else {
+            (self.status_top * zoom).round() as i32
+        };
         let bottom = f32::from(size.height) - self.keyboard.over_page();
+        let bottom = (bottom * zoom).round() as i32;
         Rect {
             x: 0,
             y: top,
             width: ((f32::from(size.width) * zoom).round() as i32).max(1),
-            height: ((bottom * zoom).round() as i32 - top).max(1),
+            height: (bottom - base).max(1),
         }
     }
 
@@ -2825,21 +2822,10 @@ impl Render for Browser {
         let page_shown = self.page.as_ref().is_some_and(Page::shown);
         let through = page_shown;
         let overlay = self.sheet.is_some() || self.tray.is_some() || self.over_page();
-        let zoom_now = gpui::app_zoom();
-        let input_top = if self.away.at_rest() {
-            if self.away.target() == 1.0 || self.fullscreen {
-                0.0
-            } else {
-                BAR * zoom_now
-            }
-        } else {
-            self.page_input_top
-        };
-        if (input_top - self.page_input_top).abs() > 0.5 || overlay != self.page_input_blocked {
-            self.page_input_top = input_top;
+        if overlay != self.page_input_blocked {
             self.page_input_blocked = overlay;
             if let Some(page) = &mut self.page {
-                page.set_input_region(input_top, overlay);
+                page.set_input_region(0.0, overlay);
             }
         }
         let columns = Self::columns(window);
@@ -2882,6 +2868,7 @@ impl Render for Browser {
             && (matches!(screen, View::Settings | View::List)
                 || (screen == View::Home && self.hero.is_none()));
         let across = px(self.across);
+        let strip = px(((rect.y + self.bar_shift()).max(0) as f32) / zoom);
         div()
             .key_context("Browser")
             .track_focus(&self.focus_handle)
@@ -2897,7 +2884,7 @@ impl Render for Browser {
                     return root.bg(backing);
                 }
                 let bar = div().absolute().top_0().left_0().right_0();
-                root.child(bar.h(place.origin.y).bg(backing))
+                root.child(bar.h(strip).bg(backing))
             })
             .font(self.font.clone())
             .text_size(px(15.))

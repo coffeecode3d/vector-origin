@@ -92,6 +92,13 @@ pub enum Event {
         tab: i64,
         on: bool,
     },
+    /// A page is an immersive full-viewport surface (Shorts, a full-screen
+    /// video or map canvas), so it lays out to the room below the bar instead
+    /// of running under it.
+    Fit {
+        tab: i64,
+        fit: bool,
+    },
     /// What is looked for in a tab's page is there `of` times, and the one
     /// shown is the `at`th.
     Found {
@@ -585,6 +592,7 @@ const SCROLL_JS: &str = r#"
   let last = window.scrollY || 0;
   let away = false;
   window.addEventListener('scroll', () => {
+    if (window.top !== window) return;
     const y = window.scrollY || 0;
     const d = y - last;
     if (Math.abs(d) < 8) return;
@@ -597,6 +605,31 @@ const SCROLL_JS: &str = r#"
       }
     }
   }, { passive: true });
+
+  // An immersive page with a viewport-filling video or canvas (Shorts,
+  // reels, a full-screen player or map) should lay out in the room below our
+  // bar rather than extending below the screen edge.
+  let lastFit = null;
+  const measureFit = () => {
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    for (const el of document.querySelectorAll('video, canvas')) {
+      const r = el.getBoundingClientRect();
+      if (r.width >= vw * 0.65 && r.height >= vh * 0.55) return true;
+    }
+    return false;
+  };
+  const reportFit = () => {
+    if (window.top !== window) return;
+    const fit = measureFit();
+    if (fit === lastFit || !window.__denial) return;
+    lastFit = fit;
+    window.__denial(JSON.stringify({ event: 'fit', fit }));
+  };
+  document.addEventListener('DOMContentLoaded', reportFit, { once: true });
+  window.addEventListener('load', reportFit, { once: true });
+  window.addEventListener('resize', reportFit, { passive: true });
+  setInterval(reportFit, 400);
 })();
 "#;
 
@@ -2610,6 +2643,14 @@ impl Backend {
                                     self.send_event(Event::Scrolled {
                                         tab,
                                         away: payload["away"].as_bool().unwrap_or(false),
+                                    });
+                                }
+                            }
+                            Some("fit") => {
+                                if let Some(tab) = tab {
+                                    self.send_event(Event::Fit {
+                                        tab,
+                                        fit: payload["fit"].as_bool().unwrap_or(false),
                                     });
                                 }
                             }

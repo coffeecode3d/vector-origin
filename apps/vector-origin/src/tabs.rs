@@ -33,6 +33,8 @@ pub struct Tab {
     pub popup: bool,
     /// It asks for the pages of a computer.
     pub desktop: bool,
+    /// Its page is a full-viewport video or canvas: it fits below the bar.
+    pub fit: bool,
     /// Its page is a bookmark.
     pub starred: bool,
     /// Firefox has it. One of the last time, or one whose process died,
@@ -71,6 +73,7 @@ impl Tab {
             private: false,
             popup: false,
             desktop: false,
+            fit: false,
             starred: false,
             live: false,
             opener: None,

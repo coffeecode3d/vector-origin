@@ -54,11 +54,16 @@ browsers, which run smoothly on the same phone.
   Vector bar, JS alert/confirm/prompt sheets, find, desktop-site UA toggle,
   clear data, settings, and basic lists. Brave is closed cleanly via
   `Browser.close` when the window closes.
-- **Page + bar layering**: the browser page fills the window from the
-  status bar down and stays there; the Vector bar floats over it and slides
-  away on scroll without resizing or relaying out Chromium (no more resize
-  spike each scroll transition). The page's Wayland input region leaves the
-  bar strip to Vector and goes empty while a sheet/menu covers it.
+- **Page + bar layering**: the page sits below the bar on its own backing
+  strip, so content (and video tops) never run behind the bar. When the bar
+  hides on scroll, the bar and the page surface slide up together: the page
+  keeps one fixed viewport height and its subsurface is only moved, never
+  resized, so Chromium does not reflow/repaint the page during transitions.
+  Immersive full-viewport video/canvas pages (YouTube Shorts, reels,
+  full-screen players, full-screen maps) report themselves via the injected
+  page script and lay out to the exact room below the bar, so their bottoms
+  are not cut off and the bar stays put. The page's Wayland input region goes
+  empty while a sheet/menu covers it.
 - **Lists**: bookmarks (`bookmarks.json`), history (`history.json`),
   downloads (CDP download events into `~/Downloads`, with progress and
   cancel), passwords (`passwords.json`, form capture prompt + autofill), and
