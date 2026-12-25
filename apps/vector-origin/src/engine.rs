@@ -299,13 +299,21 @@ impl Engine {
         events: async_channel::Sender<Event>,
         page_height: f32,
     ) -> io::Result<Self> {
-        let (child, profile) = launch_brave(sockets, phone)?;
+        let (child, profile, engine_version) = launch_brave(sockets, phone)?;
         let (requests, wanted) = channel::<Value>();
         let (gone, running) = async_channel::bounded(1);
         std::thread::Builder::new()
             .name("engine".into())
             .spawn(move || {
-                match Backend::new(wanted, events.clone(), child, profile, phone, page_height) {
+                match Backend::new(
+                    wanted,
+                    events.clone(),
+                    child,
+                    profile,
+                    phone,
+                    page_height,
+                    engine_version,
+                ) {
                     Ok(mut backend) => backend.run(),
                     Err(error) => {
                         let _ = events.send_blocking(Event::Stopped);
@@ -465,22 +473,85 @@ impl Engine {
     }
 }
 
-fn brave_program() -> io::Result<PathBuf> {
-    if let Some(program) = std::env::var_os("VECTOR_ORIGIN_BRAVE") {
-        return Ok(program.into());
+/// What Brave Origin says of itself: the Chromium major and the Brave release.
+fn engine_version_of(program: &Path) -> Option<(String, String)> {
+    let output = Command::new(program).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
     }
-    for candidate in ["/usr/bin/brave-origin", "/opt/brave-origin-bin/brave-origin"] {
-        if Path::new(candidate).exists() {
-            return Ok(candidate.into());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let token = text
+        .split_whitespace()
+        .rev()
+        .find(|token| token.contains('.') && token.chars().any(|c| c.is_ascii_digit()))?;
+    let parts: Vec<&str> = token.trim_end_matches(',').split('.').collect();
+    if parts.len() >= 4 {
+        Some((parts[0].to_owned(), parts[1..].join(".")))
+    } else {
+        Some(("159".to_owned(), token.to_owned()))
+    }
+}
+
+fn release_key(release: &str) -> Vec<u64> {
+    let mut parts: Vec<u64> = release
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect();
+    while parts.len() < 3 {
+        parts.push(0);
+    }
+    parts
+}
+
+struct EngineBinary {
+    program: PathBuf,
+    label: String,
+}
+
+/// The newest Brave Origin we have: an engine the update timer installed under
+/// `/opt/vector-origin-engine`, or the system package, whichever is newer.
+fn brave_program() -> io::Result<EngineBinary> {
+    let mut candidates = Vec::new();
+    if let Some(program) = std::env::var_os("VECTOR_ORIGIN_BRAVE") {
+        candidates.push(PathBuf::from(program));
+    } else {
+        candidates.push(PathBuf::from("/opt/vector-origin-engine/current/brave-origin"));
+        candidates.push(PathBuf::from("/usr/bin/brave-origin"));
+        candidates.push(PathBuf::from("/opt/brave-origin-bin/brave-origin"));
+    }
+    let mut best: Option<(PathBuf, String, String, Vec<u64>)> = None;
+    for candidate in &candidates {
+        if !candidate.exists() {
+            continue;
+        }
+        let (chromium, release) = engine_version_of(candidate).unwrap_or_default();
+        let key = if release.is_empty() {
+            Vec::new()
+        } else {
+            release_key(&release)
+        };
+        let better = best.as_ref().is_none_or(|(_, _, _, best_key)| key > *best_key);
+        if better {
+            best = Some((candidate.clone(), chromium, release, key));
         }
     }
-    Err(io::Error::other("Brave Origin is not installed"))
+    let Some((program, chromium, release, _)) = best else {
+        return Err(io::Error::other("Brave Origin is not installed"));
+    };
+    let label = if release.is_empty() {
+        "Brave Origin · Chromium 159".to_owned()
+    } else if chromium.is_empty() {
+        format!("Brave Origin {release}")
+    } else {
+        format!("Brave Origin {release} · Chromium {chromium}")
+    };
+    Ok(EngineBinary { program, label })
 }
 
 /// Starts Brave Origin on our private display, with an isolated profile and
 /// remote debugging. The profile is marked as past Brave Origin's first-run
 /// page, so the window is the normal Chromium window from the first frame.
-fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf)> {
+fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf, String)> {
     let data = data_directory()?;
     std::fs::create_dir_all(&data)?;
     let profile = data.join("brave-profile");
@@ -510,7 +581,8 @@ fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf)>
         std::fs::write(&prefs_path, serde_json::to_vec(&prefs)?)?;
     }
     let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
-    let program = brave_program()?;
+    let engine = brave_program()?;
+    let program = engine.program.clone();
     let log = std::fs::File::create(data.join("brave.log"))?;
     let log_err = log.try_clone()?;
     let mut command = Command::new(&program);
@@ -536,7 +608,7 @@ fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf)>
         .stderr(Stdio::from(log_err));
     command
         .spawn()
-        .map(|child| (child, profile))
+        .map(|child| (child, profile, engine.label))
         .map_err(|error| io::Error::other(format!("{}: {error}", program.display())))
 }
 
@@ -613,7 +685,9 @@ const SCROLL_JS: &str = r#"
   const measureFit = () => {
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
+    let seen = 0;
     for (const el of document.querySelectorAll('video, canvas')) {
+      if (++seen > 8) break;
       const r = el.getBoundingClientRect();
       if (r.width >= vw * 0.65 && r.height >= vh * 0.55) return true;
     }
@@ -629,7 +703,10 @@ const SCROLL_JS: &str = r#"
   document.addEventListener('DOMContentLoaded', reportFit, { once: true });
   window.addEventListener('load', reportFit, { once: true });
   window.addEventListener('resize', reportFit, { passive: true });
-  setInterval(reportFit, 400);
+  // Look again while late media appears, then settle to a cheap periodic
+  // check; checking layout of every video/canvas on a busy feed is not free.
+  for (const ms of [120, 320, 750, 1600, 3200]) setTimeout(reportFit, ms);
+  setInterval(reportFit, 2000);
 })();
 "#;
 
@@ -782,6 +859,7 @@ struct Backend {
     next_negative: i64,
     next_ask: i64,
     asks: HashMap<i64, PendingAnswer>,
+    engine_version: String,
     settings: SettingsState,
     chrome_probed: bool,
     chrome_sent: bool,
@@ -929,6 +1007,7 @@ impl Backend {
         profile: PathBuf,
         phone: bool,
         page_height: f32,
+        engine_version: String,
     ) -> io::Result<Self> {
         let cdp = match connect_browser(&profile, &mut child) {
             Ok(cdp) => cdp,
@@ -973,6 +1052,7 @@ impl Backend {
             next_negative: -1,
             next_ask: 1,
             asks: HashMap::new(),
+            engine_version,
             settings: SettingsState::default(),
             chrome_probed: false,
             chrome_sent: false,
@@ -2137,7 +2217,7 @@ impl Backend {
             engine: SharedString::from(self.settings.engine),
             strict: self.settings.strict,
             https_only: self.settings.https_only,
-            version: SharedString::from("Brave Origin · Chromium 159"),
+            version: SharedString::from(self.engine_version.clone()),
         }));
     }
 

@@ -2299,14 +2299,21 @@ impl Browser {
         if event.source != gpui::ScrollSource::Touch {
             return false;
         }
-        let delta = match event.delta {
-            gpui::ScrollDelta::Pixels(p) => f32::from(p.x),
-            gpui::ScrollDelta::Lines(p) => p.x * 18.0,
+        let (delta, delta_y) = match event.delta {
+            gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            gpui::ScrollDelta::Lines(p) => (p.x * 18.0, p.y * 18.0),
         };
         let now = Instant::now();
         match event.touch_phase {
             TouchPhase::Started => {
-                if delta.abs() < 0.01 || self.swipe.is_some() || !bounds.contains(&event.position) {
+                if self.swipe.is_some() || !bounds.contains(&event.position) {
+                    return false;
+                }
+                // A gesture that catches a fling opens with a zero delta in
+                // both axes; a vertical pan opens with only its y delta. Only
+                // the former is ours from the first pixel.
+                let caught = delta.abs() < 0.01 && delta_y.abs() < 0.01;
+                if delta.abs() < 0.01 && !caught {
                     return false;
                 }
                 self.swipe = Some(CardSwipe {
@@ -2332,6 +2339,11 @@ impl Browser {
                 let v = delta / dt;
                 swipe.velocity = swipe.velocity * 0.6 + v * 0.4;
                 swipe.last_at = now;
+                if delta.abs() < 0.01 && swipe.x.abs() < 0.01 {
+                    // A caught fling that turned vertical, or no sideways
+                    // movement yet.
+                    return false;
+                }
                 swipe.x += delta;
                 swipe.dragging = true;
                 cx.notify();
@@ -2346,6 +2358,9 @@ impl Browser {
                     return false;
                 }
                 swipe.x += delta;
+                if swipe.x.abs() < 0.01 && delta.abs() < 0.01 {
+                    return false;
+                }
                 let fast = swipe.velocity.abs() > 800.0
                     && swipe.velocity.signum() == swipe.x.signum()
                     && swipe.x.abs() > 24.0;

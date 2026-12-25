@@ -80,7 +80,24 @@ browsers, which run smoothly on the same phone.
 - **Settings/About** now reads `Vector Origin 0.6.0` / `Engine: Brave
   Origin · Chromium 159` instead of Firefox.
 - Swipe-to-close tab cards (threshold/flick + spring-back); tapping outside
-  the bottom menu sheet dismisses it.
+  the bottom menu sheet dismisses it. Consecutive swipes work: a card gesture
+  that catches a post-fling touch (GPUI emits its opening `Started` with a
+  zero delta) now starts the swipe instead of being ignored, so closing one
+  tab no longer blocks the next until the grid is reopened.
+- **Engine updates**: a root systemd timer
+  (`tools/vector-origin-engine-update.timer`, installed with
+  `tools/install-engine-updater.sh`) checks Brave Origin's latest GitHub
+  release every six hours and at boot, verifies its SHA-256, and installs it
+  to `/opt/vector-origin-engine/<version>` with a setuid `chrome-sandbox` and
+  an atomic `current` symlink. The app compares that managed engine with the
+  system `brave-origin-bin` package at launch and runs whichever reports the
+  newer version (Settings/About shows the chosen version), so browser-engine
+  security releases arrive without rebuilding Vector Origin. Installed and
+  verified on the phone: it moved from 1.101.63 to 1.101.68 automatically.
+- **Small performance pass**: the fit-detection script no longer polls every
+  video/canvas every 400 ms on busy pages (bounded checks while loading, then
+  a low-frequency capped scan), removing steady layout reads while scrolling
+  heavy feeds.
 - Verified live on the Pixel 7 Pro: loading `https://example.org/`, tapping
   its Learn More link to iana.org with the address bar following, opening a
   new tab from the tabs grid, loading Wikipedia from a suggestion, tab
