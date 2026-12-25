@@ -13,7 +13,7 @@ repository served from GitHub Releases. One command adds the repository to
 pacman and installs Vector Origin:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/coffeecode3d/vector-origin/main/tools/install.sh | sudo sh
+curl -fsSL --retry 3 https://raw.githubusercontent.com/coffeecode3d/vector-origin/main/tools/install.sh | sudo sh
 ```
 
 It writes `/etc/pacman.d/vector-origin.conf` (`Server =

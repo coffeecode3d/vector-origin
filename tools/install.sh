@@ -1,7 +1,7 @@
 #!/bin/sh
 # Adds the Vector Origin pacman repository and installs Vector Origin.
 # One-liner:
-#   curl -fsSL https://raw.githubusercontent.com/coffeecode3d/vector-origin/main/tools/install.sh | sudo sh
+#   curl -fsSL --retry 3 https://raw.githubusercontent.com/coffeecode3d/vector-origin/main/tools/install.sh | sudo sh
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then

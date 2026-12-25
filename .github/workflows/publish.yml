@@ -13,7 +13,8 @@ on:
       - 'libraries/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'tools/**'
+      - 'tools/build-package'
+      - 'tools/publish-repo.sh'
       - '.github/workflows/publish.yml'
   workflow_dispatch:
 
