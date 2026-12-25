@@ -1,4 +1,5 @@
 mod browser;
+mod cdp;
 mod default;
 mod engine;
 mod find;

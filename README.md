@@ -37,38 +37,38 @@ browsers, which run smoothly on the same phone.
   workspace as `apps/vector-origin`; renamed the instance bus, data and
   socket directories to `org.denialwm.VectorOrigin` / `vector-origin` so
   it can coexist with Vector5.
-- First milestone: **Brave Origin renders inside our Vector5-style window**
-  through the existing Wayland proxy (`page.rs`), with our top bar above it.
-  Brave runs with an isolated profile
-  (`~/.local/share/vector-origin/brave-profile`), `--ozone-platform=wayland`,
-  `WAYLAND_DISPLAY` pointing at our proxy socket and
-  `--remote-debugging-port=0`.
+- **Vector UI now fully replaces Brave's own interface.** Brave Origin runs
+  as a normal Chromium window on our private Wayland socket, with an
+  isolated profile (`~/.local/share/vector-origin/brave-profile`) seeded
+  with `brave.origin.free_tier_accepted` and Translate disabled. Its own
+  tab strip, toolbar and titlebar are cropped out of the composited surface
+  through `wp_viewport` (`page.rs`), while our GPUI window draws the whole
+  Vector5 interface. Touch/pointer Y coordinates are offset by the cropped
+  chrome height so they line up with Chromium's page.
+- **Real CDP engine** (`src/cdp.rs` + `src/engine.rs`): raw blocking
+  loopback WebSocket to Chromium's DevTools endpoint. Supports typed
+  addresses/searches, navigation, loading/title/location events, mobile
+  Chrome UA + touch emulation, back/forward/reload/stop, new tabs and tab
+  switching (`Target.activateTarget`), closing tabs, tab previews via
+  `Page.captureScreenshot`, scroll direction reporting to hide/show the
+  Vector bar, JS alert/confirm/prompt sheets, find, desktop-site UA toggle,
+  clear data, settings, and basic lists. Brave is closed cleanly via
+  `Browser.close` when the window closes.
+- Verified live on the Pixel 7 Pro: loading `https://example.org/`, tapping
+  its Learn More link to iana.org with the address bar following, opening a
+  new tab from the tabs grid, loading Wikipedia from a suggestion, tab
+  previews, and switching back to the first tab. The app launches from the
+  launcher entry `org.denialwm.VectorOrigin.desktop`.
 
-Two Chromium-specific fixes were needed in the proxy:
+Still to do / known limits:
 
-1. Chromium opens **more than one Wayland connection** (not just one, as
-   Firefox did). `Focus` and passed events are now filtered by
-   `ObjectId::same_client_as`: a keyboard only gets focus for a surface of
-   its own connection, and an event naming an object from another
-   connection is not sent to a client that does not own it.
-2. Chromium draws its whole window in the **root wl_surface**, unlike
-   Firefox whose page was drawn in child subsurfaces. The old code set the
-   root surface's `wp_alpha_modifier` to 0 to hide Firefox's placeholder;
-   for Chromium the root surface is left visible (only the 1x1 holder is
-   hidden).
-
-Still to do:
-
-- Replace the stub `engine.rs` with a CDP backend (raw WebSocket + JSON):
-  tabs/targets, navigation, history/back-forward, loading/title events,
-  previews via `Page.captureScreenshot`, JS dialogs via
-  `Page.javascriptDialogOpening`, scroll reporting via a binding +
-  userscript, settings/clear data, etc.
-- Hide Brave's own window chrome/titlebar and first-run onboarding (use CDP
-  to navigate/close startup targets, crop/offset the browser surface, or
-  both); initial test hit the fresh-profile first-run page.
-- Test touch input, keyboard, mobile user agent/pointer, rotation and
-  performance on the Pixel 7 Pro.
+- Lists (bookmarks/history/downloads/passwords/extensions) return empty for
+  now; bookmarks/star state is in-memory; zoom/find counts are basic;
+  private tabs are not isolated in a separate Chromium context yet.
+- No favicon fetching (cards use site defaults); permissions/site dialogs
+  and file pickers not wired to Vector sheets yet.
+- Extra smoothing animations and fine polish on top of Vector5's existing
+  transitions are still to come.
 
 ## Research notes (Pixel 7 Pro, 2026-12-24)
 

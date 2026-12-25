@@ -102,6 +102,9 @@ enum Command {
     Show(bool),
     /// Keys and text are for our window, not for Firefox.
     KeepKeys(bool),
+    /// How much of the top of the browser's window is its own UI, in surface
+    /// units; it is cropped out so only the page shows.
+    Chrome(f32),
     Quit,
 }
 
@@ -258,6 +261,12 @@ impl Page {
                 eprintln!("vector-origin: moving the page: {error}");
             }
         }
+    }
+
+    /// Sets how much of the top of the browser's window is its own UI, in
+    /// surface units; it is cropped out so only the page shows.
+    pub fn set_chrome(&mut self, chrome: f32) {
+        self.send(Command::Chrome(chrome));
     }
 
     /// Whether what is typed is ours, not Firefox's.
@@ -441,6 +450,11 @@ struct Display {
     hidden_holder_modifier: client::ObjectId,
     toplevels: Vec<Toplevel>,
     rect: Rect,
+    /// The browser's own window chrome, in surface units, cropped from the top.
+    chrome: f32,
+    surface_viewport: HashMap<server::ObjectId, server::ObjectId>,
+    viewport_surface: HashMap<server::ObjectId, server::ObjectId>,
+    viewport_source: HashMap<server::ObjectId, (i32, i32, i32, i32)>,
     shown: bool,
     keys_kept: bool,
     focus: Vec<Focus>,
@@ -507,6 +521,53 @@ fn map_args<From, To>(
 }
 
 impl Display {
+    /// Cuts `chrome` surface units off the top of a full-buffer source
+    /// rectangle given in 24.8 fixed point buffer coordinates.
+    fn cropped_source(&self, raw: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = raw;
+        if self.chrome <= 0.0 || self.rect.width <= 0 {
+            return raw;
+        }
+        let crop = (self.chrome as f64 * w as f64 / self.rect.width as f64).round() as i32;
+        let crop = crop.clamp(0, h.saturating_sub(1));
+        (x, y + crop, w, (h - crop).max(1))
+    }
+
+    /// Sends the cropped viewport for every toplevel browser surface, after a
+    /// layout or chrome-height change.
+    fn apply_viewports(&self) {
+        if self.rect.width <= 0 || self.rect.height <= 0 {
+            return;
+        }
+        for (surface, viewport) in &self.surface_viewport {
+            if !self.toplevels.iter().any(|toplevel| &toplevel.surface == surface) {
+                continue;
+            }
+            let Some(host) = self.to_host.get(viewport).cloned() else {
+                continue;
+            };
+            let Some(&raw) = self.viewport_source.get(viewport) else {
+                continue;
+            };
+            let (x, y, w, h) = self.cropped_source(raw);
+            self.request(
+                &host,
+                1,
+                [
+                    Argument::Fixed(x),
+                    Argument::Fixed(y),
+                    Argument::Fixed(w),
+                    Argument::Fixed(h),
+                ],
+            );
+            self.request(
+                &host,
+                2,
+                [Argument::Int(self.rect.width), Argument::Int(self.rect.height)],
+            );
+        }
+    }
+
     fn request(
         &self,
         sender: &client::ObjectId,
@@ -573,8 +634,59 @@ impl Display {
     }
 
     /// A request of Firefox's to Denial.
-    fn pass_on(&mut self, handle: &Handle, request: ServerMessage) -> Option<Role> {
+    fn pass_on(&mut self, handle: &Handle, mut request: ServerMessage) -> Option<Role> {
         let interface = request.sender_id.interface();
+        if interface.name == "wp_viewporter" && request.opcode == 1
+            && let Some(viewport) = new_id(&request)
+            && let Some(Argument::Object(surface)) = request.args.get(1)
+        {
+            self.surface_viewport.insert(surface.clone(), viewport.clone());
+            self.viewport_surface.insert(viewport, surface.clone());
+        }
+        let is_page_viewport = interface.name == "wp_viewport"
+            && self
+                .viewport_surface
+                .get(&request.sender_id)
+                .is_some_and(|surface| self.toplevels.iter().any(|t| &t.surface == surface));
+        if is_page_viewport {
+            match request.opcode {
+                // set_source: store the full buffer rectangle and send the
+                // rectangle with the browser's own chrome cropped off the top.
+                1 => {
+                    if let [
+                        Argument::Fixed(x),
+                        Argument::Fixed(y),
+                        Argument::Fixed(w),
+                        Argument::Fixed(h),
+                    ] = request.args[..]
+                    {
+                        self.viewport_source
+                            .insert(request.sender_id.clone(), (x, y, w, h));
+                        let (x, y, w, h) = self.cropped_source((x, y, w, h));
+                        request.args = [
+                            Argument::Fixed(x),
+                            Argument::Fixed(y),
+                            Argument::Fixed(w),
+                            Argument::Fixed(h),
+                        ]
+                        .into_iter()
+                        .collect();
+                    }
+                }
+                // set_destination: the destination is always the page area.
+                2 => {
+                    if self.rect.width > 0 && self.rect.height > 0 {
+                        request.args = [
+                            Argument::Int(self.rect.width),
+                            Argument::Int(self.rect.height),
+                        ]
+                        .into_iter()
+                        .collect();
+                    }
+                }
+                _ => {}
+            }
+        }
         let created = new_id(&request);
         if !self.shown && interface.name == "wl_surface" && request.opcode == 3 {
             self.hidden_frames.extend(created);
@@ -693,12 +805,13 @@ impl Display {
                 [Argument::Int(self.rect.x), Argument::Int(self.rect.y)],
             );
             self.serial += 1;
+            let height = self.rect.height + self.chrome.round() as i32;
             let _ = handle.send_event(message(
                 toplevel.id.clone(),
                 0,
                 [
                     Argument::Int(self.rect.width),
-                    Argument::Int(self.rect.height),
+                    Argument::Int(height),
                     Argument::Array(Box::new(states)),
                 ],
             ));
@@ -794,7 +907,7 @@ impl Display {
     }
 
     /// An event of Denial's.
-    fn event(&mut self, handle: &Handle, event: HostMessage) {
+    fn event(&mut self, handle: &Handle, mut event: HostMessage) {
         if event.sender_id == self.registry {
             return self.global(handle, event);
         }
@@ -910,6 +1023,24 @@ impl Display {
             ("wl_pointer", "motion") => self.point(&event, false, 1),
             _ if ours => return,
             _ => {}
+        }
+        // The viewport crops Chromium's own toolbar off the top, but its
+        // input coordinates still count from the uncropped window; move
+        // touches and the pointer down by what was cropped.
+        if !ours && self.chrome > 0.0 {
+            let delta = (self.chrome * 256.0).round() as i32;
+            let y_index = match (interface.name, desc.name) {
+                ("wl_touch", "down") => Some(5),
+                ("wl_touch", "motion") => Some(3),
+                ("wl_pointer", "enter") => Some(3),
+                ("wl_pointer", "motion") => Some(2),
+                _ => None,
+            };
+            if let Some(index) = y_index
+                && let Some(Argument::Fixed(y)) = event.args.get_mut(index)
+            {
+                *y += delta;
+            }
         }
         let mut made = Vec::new();
         let args = map_args(&event.args, |id, new| {
@@ -1209,6 +1340,10 @@ fn run(
         hidden_holder_modifier: null(),
         toplevels: Vec::new(),
         rect: place.rect,
+        chrome: 0.0,
+        surface_viewport: HashMap::new(),
+        viewport_surface: HashMap::new(),
+        viewport_source: HashMap::new(),
         shown: false,
         keys_kept: false,
         focus: Vec::new(),
@@ -1298,6 +1433,12 @@ fn run(
                     Command::Place(rect) => {
                         display.rect = rect;
                         display.lay_out(&handle);
+                        display.apply_viewports();
+                    }
+                    Command::Chrome(chrome) => {
+                        display.chrome = chrome.max(0.0);
+                        display.lay_out(&handle);
+                        display.apply_viewports();
                     }
                     Command::Show(shown) => display.show(shown, &handle),
                     Command::KeepKeys(kept) => display.keep_keys(kept, &handle),

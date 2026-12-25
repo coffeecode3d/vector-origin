@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Vector5 Beta
+Name=Vector Origin Beta
 Comment=Browse the web
-Exec=/home/logix/.local/bin/vector5 %u
-Icon=org.denialwm.Vector5
+Exec=/home/coffee/.local/bin/vector-origin %u
+Icon=org.denialwm.VectorOrigin
 Terminal=false
 Categories=Network;WebBrowser;
 MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;application/xhtml+xml;

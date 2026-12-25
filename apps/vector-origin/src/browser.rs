@@ -257,8 +257,15 @@ impl Focusable for Browser {
 /// Whether this is a phone or a tablet: its device tree says so, and a PC has
 /// none.
 fn is_phone() -> bool {
-    std::fs::read("/proc/device-tree/chassis-type")
+    if std::fs::read("/proc/device-tree/chassis-type")
         .is_ok_and(|kind| matches!(kind.trim_ascii_end(), b"handset\0" | b"tablet\0"))
+    {
+        return true;
+    }
+    // Pixel kernels here have no chassis-type; their compatible string still
+    // says they are a phone.
+    std::fs::read("/proc/device-tree/compatible")
+        .is_ok_and(|compatible| compatible.split(|byte| *byte == 0).any(|part| part.starts_with(b"google,gs")))
 }
 
 impl Browser {
@@ -549,10 +556,11 @@ impl Browser {
         };
         let sockets = Sockets::new()?;
         // The page leaves the window before the window closes: see `close`.
+        let rect = self.page_rect(window);
         self.page = Some(unsafe {
-            Page::new(display, surface, &sockets.display(), self.page_rect(window))
+            Page::new(display, surface, &sockets.display(), rect)
         }?);
-        self.engine = Some(Engine::start(&sockets, self.phone, events)?);
+        self.engine = Some(Engine::start(&sockets, self.phone, events, rect.height as f32)?);
         Ok(())
     }
 
@@ -603,6 +611,12 @@ impl Browser {
 
     fn take(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Chrome(chrome) => {
+                if let Some(page) = &mut self.page {
+                    page.set_chrome(chrome);
+                }
+                cx.notify();
+            }
             Event::Location {
                 tab,
                 url,

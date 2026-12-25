@@ -3,22 +3,27 @@
 //! is browser/denial/content/window.js in our Firefox.
 
 use std::cell::Cell;
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixListener;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use denial_look_gpui::Icon;
 use gpui::SharedString;
 use serde_json::{Value, json};
 
-use crate::picker::{Pick, parse_day};
+use crate::cdp::Cdp;
+use crate::picker::Pick;
 use crate::tabs::{Tab, data_directory};
 
 /// What Firefox says of its tabs.
 pub enum Event {
+    /// How much of the top of the browser's window is its own UI, in surface
+    /// units; the page area is cropped there.
+    Chrome(f32),
     Location {
         tab: i64,
         url: String,
@@ -275,55 +280,29 @@ impl Sockets {
 }
 
 impl Engine {
-    /// Starts Brave Origin on the display at `sockets`, its pages a `phone`'s or a
-    /// computer's.
+    /// Starts Brave Origin on the display at `sockets`, its pages a `phone`'s
+    /// or a computer's. `page_height` is the height of the page area in
+    /// surface units, used to work out how much of Chromium's window is its
+    /// own chrome.
     pub fn start(
         sockets: &Sockets,
         phone: bool,
         events: async_channel::Sender<Event>,
+        page_height: f32,
     ) -> io::Result<Self> {
-        let brave = launch_brave(sockets, phone)?;
+        let (child, profile) = launch_brave(sockets, phone)?;
         let (requests, wanted) = channel::<Value>();
         let (gone, running) = async_channel::bounded(1);
         std::thread::Builder::new()
             .name("engine".into())
             .spawn(move || {
-                let mut brave = brave;
-                while let Ok(request) = wanted.recv() {
-                    match request["cmd"].as_str().unwrap_or("") {
-                        "load" => {
-                            let tab = request["tab"].as_i64().unwrap_or(1);
-                            let text = request["text"].as_str().unwrap_or("").to_owned();
-                            let _ = events.send_blocking(Event::Loading { tab, on: true });
-                            let _ = events.send_blocking(Event::Location {
-                                tab,
-                                url: text,
-                                site: None,
-                                back: false,
-                                forward: false,
-                            });
-                            let _ = events.send_blocking(Event::Title {
-                                tab,
-                                title: "".into(),
-                            });
-                            let _ = events.send_blocking(Event::Loading { tab, on: false });
-                        }
-                        "preview" => {
-                            let tab = request["tab"].as_i64().unwrap_or(1);
-                            let path = request["path"].as_str().unwrap_or("").into();
-                            let _ = events.send_blocking(Event::Preview {
-                                tab,
-                                path,
-                                width: 1,
-                                height: 1,
-                            });
-                        }
-                        _ => {}
+                match Backend::new(wanted, events.clone(), child, profile, phone, page_height) {
+                    Ok(mut backend) => backend.run(),
+                    Err(error) => {
+                        let _ = events.send_blocking(Event::Stopped);
+                        eprintln!("vector-origin: Brave: {error}");
                     }
                 }
-                let _ = brave.kill();
-                let _ = brave.wait();
-                let _ = events.send_blocking(Event::Stopped);
                 drop(gone);
             })?;
         Ok(Self {
@@ -473,8 +452,6 @@ impl Engine {
     }
 
     fn send(&self, request: Value) {
-        // Held until Brave is there; lost only when it is gone, which the
-        // browser is told of.
         let _ = self.requests.send(request);
     }
 }
@@ -492,11 +469,41 @@ fn brave_program() -> io::Result<PathBuf> {
 }
 
 /// Starts Brave Origin on our private display, with an isolated profile and
-/// remote debugging; the page surface comes back through `page.rs`.
-fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<Child> {
-    let profile = data_directory()?.join("brave-profile");
+/// remote debugging. The profile is marked as past Brave Origin's first-run
+/// page, so the window is the normal Chromium window from the first frame.
+fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf)> {
+    let data = data_directory()?;
+    std::fs::create_dir_all(&data)?;
+    let profile = data.join("brave-profile");
     std::fs::create_dir_all(&profile)?;
+    let local_state = profile.join("Local State");
+    let mut state: Value = std::fs::read(&local_state)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if state["brave"]["origin"]["free_tier_accepted"].as_bool() != Some(true) {
+        state["brave"]["origin"]["free_tier_accepted"] = json!(true);
+        std::fs::write(&local_state, serde_json::to_vec(&state)?)?;
+    }
+    // No Chromium translation bubble over the page: our window is the whole
+    // browser interface.
+    let prefs_dir = profile.join("Default");
+    std::fs::create_dir_all(&prefs_dir)?;
+    let prefs_path = prefs_dir.join("Preferences");
+    let mut prefs: Value = std::fs::read(&prefs_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if prefs["translate"]["enabled"].as_bool() != Some(false) {
+        prefs["translate"]["enabled"] = json!(false);
+        std::fs::write(&prefs_path, serde_json::to_vec(&prefs)?)?;
+    }
+    let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
     let program = brave_program()?;
+    let log = std::fs::File::create(data.join("brave.log"))?;
+    let log_err = log.try_clone()?;
     let mut command = Command::new(&program);
     command
         .arg("--ozone-platform=wayland")
@@ -505,272 +512,1202 @@ fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<Child> {
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
+        .arg("--disable-features=Translate,TranslateUI")
+        .arg("--noerrdialogs")
+        .arg("--disable-infobars")
+        .arg("about:blank")
         .env("WAYLAND_DISPLAY", sockets.display())
         .env("GDK_BACKEND", "wayland")
         .env("NO_AT_BRIDGE", "1")
         .env_remove("DISPLAY")
         .env_remove("XDG_ACTIVATION_TOKEN")
         .env_remove("DESKTOP_STARTUP_ID")
-        .stdin(Stdio::null());
-    let log = std::fs::File::create(data_directory()?.join("brave.log"))?;
-    let log2 = log.try_clone()?;
-    command
+        .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2));
-    command.spawn().map_err(|error| {
-        io::Error::other(format!("{}: {error}", program.display()))
-    })
+        .stderr(Stdio::from(log_err));
+    command
+        .spawn()
+        .map(|child| (child, profile))
+        .map_err(|error| io::Error::other(format!("{}: {error}", program.display())))
 }
 
-fn parse(line: &str) -> Option<Event> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    let tab = || value["tab"].as_i64();
-    let text = |name: &str| Some(value[name].as_str()?.to_owned());
-    let on = |name: &str| value[name].as_bool();
-    Some(match value["event"].as_str()? {
-        "location" => Event::Location {
-            tab: tab()?,
-            url: text("url")?,
-            site: text("site"),
-            back: on("back")?,
-            forward: on("forward")?,
-        },
-        "preview" => Event::Preview {
-            tab: tab()?,
-            path: text("path")?.into(),
-            width: value["width"].as_u64()?.try_into().ok()?,
-            height: value["height"].as_u64()?.try_into().ok()?,
-        },
-        "title" => Event::Title {
-            tab: tab()?,
-            title: text("title")?,
-        },
-        "loading" => Event::Loading {
-            tab: tab()?,
-            on: on("on")?,
-        },
-        "shown" => Event::Shown(tab()?),
-        "scrolled" => Event::Scrolled {
-            tab: tab()?,
-            away: on("away")?,
-        },
-        "grown" => Event::Grown(tab()?),
-        "opened" => Event::Opened {
-            tab: tab()?,
-            from: value["from"].as_i64(),
-            popup: value["popup"] == true,
-            behind: value["behind"] == true,
-        },
-        "front" => Event::Front(tab()?),
-        "closed" => Event::Closed(tab()?),
-        "gone" => Event::Gone(tab()?),
-        "settings" => Event::Settings(Settings {
-            engines: value["engines"]
-                .as_array()?
-                .iter()
-                .filter_map(|engine| Some(engine.as_str()?.to_owned().into()))
-                .collect(),
-            engine: text("engine")?.into(),
-            strict: on("strict")?,
-            https_only: on("httpsOnly")?,
-            version: text("version")?.into(),
-        }),
-        "searched" => Event::Searched(text("text")?),
-        "cleared" => Event::Cleared,
-        "ask" => Event::Ask(Box::new(parse_ask(&value)?)),
-        "fullscreen" => Event::Fullscreen(on("on")?),
-        "unask" => Event::Unask(value["id"].as_i64()?),
-        "list" => Event::List(
-            List::from(&value["list"])?,
-            value["rows"].as_array()?.iter().map(parse_entry).collect(),
-        ),
-        "show" => Event::ShowList(List::from(&value["list"])?),
-        "open" => Event::Open {
-            url: text("url")?,
-            how: match value["how"].as_str()? {
-                "new" => How::NewTab,
-                "private" => How::Private,
-                _ => How::Here,
-            },
-        },
-        "copy" => Event::Copy(text("text")?),
-        "launch" => Event::Launch(text("what")?),
-        "starred" => Event::Starred {
-            tab: tab()?,
-            on: on("on")?,
-        },
-        "found" => Event::Found {
-            tab: tab()?,
-            at: value["at"].as_i64()?,
-            of: value["of"].as_i64()?,
-        },
-        "notice" => Event::Notice {
-            id: value["id"].as_i64()?,
-            text: text("text")?.into(),
-            button: text("button").map(SharedString::from),
-        },
-        _ => return None,
-    })
-}
-
-fn shared(value: &Value) -> SharedString {
-    value.as_str().unwrap_or_default().to_owned().into()
-}
-
-/// The icons by the names Firefox's side has for them.
-fn parse_icon(name: &Value) -> Option<Icon> {
-    Some(match name.as_str()? {
-        "back" => Icon::Back,
-        "block" => Icon::Block,
-        "close" => Icon::Close,
-        "copy" => Icon::Copy,
-        "cut" => Icon::Cut,
-        "delete" => Icon::Delete,
-        "extension" => Icon::Extension,
-        "file" => Icon::File,
-        "list" => Icon::List,
-        "paste" => Icon::Paste,
-        "forward" => Icon::Chevron,
-        "image" => Icon::Photos,
-        "key" => Icon::Key,
-        "message" => Icon::Message,
-        "more" => Icon::More,
-        "site" => Icon::Language,
-        "person" => Icon::Person,
-        "plus" => Icon::Plus,
-        "power" => Icon::Power,
-        "private" => Icon::Private,
-        "recent" => Icon::Recent,
-        "rename" => Icon::New,
-        "search" => Icon::Search,
-        "retry" => Icon::Retry,
-        "save" => Icon::Update,
-        "send" => Icon::Send,
-        "settings" => Icon::Settings,
-        "share" => Icon::Share,
-        "star" => Icon::Star,
-        _ => return None,
-    })
-}
-
-fn parse_entry(row: &Value) -> Entry {
-    Entry {
-        id: row["id"].as_i64().unwrap_or(-1),
-        title: shared(&row["title"]),
-        detail: shared(&row["detail"]),
-        icon: parse_icon(&row["icon"]),
-        end: parse_icon(&row["end"]),
-        progress: row["progress"].as_f64().map(|at| at as f32),
-        heading: row["heading"] == true,
-    }
-}
-
-fn parse_ask(value: &Value) -> Option<Ask> {
-    let text = shared;
-    let list = |name: &str| value[name].as_array().into_iter().flatten();
-    Some(Ask {
-        id: value["id"].as_i64()?,
-        tab: value["tab"].as_i64(),
-        title: text(&value["title"]),
-        text: text(&value["text"]),
-        options: list("options")
-            .map(|option| Choice {
-                label: text(&option["label"]),
-                value: option["value"].as_i64().unwrap_or(-1),
-                icon: parse_icon(&option["icon"]),
-                heading: option["heading"] == true,
-                disabled: option["disabled"] == true,
-            })
-            .collect(),
-        chosen: value["chosen"].as_i64(),
-        fields: list("fields")
-            .map(|field| Field {
-                label: text(&field["label"]),
-                value: field["value"].as_str().unwrap_or_default().to_owned(),
-                secret: field["secret"] == true,
-            })
-            .collect(),
-        in_field: value["inField"] == true,
-        pick: value["pick"].is_object().then(|| {
-            let pick = &value["pick"];
-            let names = |name: &str| pick[name].as_array().into_iter().flatten().map(shared);
-            Pick {
-                value: pick["value"].as_str().unwrap_or_default().to_owned(),
-                date: pick["date"] == true,
-                time: pick["time"] == true,
-                min: pick["min"].as_str().and_then(parse_day),
-                max: pick["max"].as_str().and_then(parse_day),
-                months: names("months").collect(),
-                weekdays: names("weekdays").collect(),
-                first: pick["first"].as_i64().unwrap_or(0),
+fn connect_browser(profile: &Path, child: &mut Child) -> io::Result<Cdp> {
+    let file = profile.join("DevToolsActivePort");
+    let start = Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                if let Ok(port) = port.trim().parse::<u16>() {
+                    if let Ok(cdp) = Cdp::connect(port, path.trim()) {
+                        return Ok(cdp);
+                    }
+                }
             }
-        }),
-        check: value["check"]
-            .is_object()
-            .then(|| (text(&value["check"]["label"]), value["check"]["on"] == true)),
-        buttons: list("buttons")
-            .map(|button| button.as_str().map(|label| label.to_owned().into()))
-            .collect(),
-    })
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "Brave left before DevTools was ready: {status}"
+            )));
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("Brave did not open DevTools in time"));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+const MOBILE_UA: &str = "Mozilla/5.0 (Linux; Android 16; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+const SCROLL_JS: &str = r#"
+(() => {
+  let last = window.scrollY || 0;
+  let away = false;
+  window.addEventListener('scroll', () => {
+    const y = window.scrollY || 0;
+    const d = y - last;
+    if (Math.abs(d) < 8) return;
+    last = y;
+    let now = d > 0 && y > 40;
+    if (now !== away) {
+      away = now;
+      if (window.__denial) {
+        window.__denial(JSON.stringify({ event: 'scroll', away }));
+      }
+    }
+  }, { passive: true });
+})();
+"#;
 
-    #[test]
-    fn firefox_opens_our_window() {
-        let window = |path: &str, phone| window(Path::new(path), phone);
-        let ours = "chrome://denial/content/window.xhtml?control=";
-        assert_eq!(window("/run/a-b/c", false), format!("{ours}/run/a-b/c"));
-        assert_eq!(window("/a b&", true), format!("{ours}/a%20b%26&phone"));
+struct KnownTarget {
+    id: String,
+    title: String,
+    url: String,
+    tab: Option<i64>,
+    session: Option<String>,
+    attaching: bool,
+    enabled: bool,
+    main_frame: Option<String>,
+    loading: bool,
+    desktop: bool,
+    can_back: bool,
+    can_forward: bool,
+    dialog: Option<i64>,
+}
+
+struct HistoryRetry {
+    at: Instant,
+    tries: u8,
+    session: String,
+    tab: i64,
+    url: String,
+}
+
+enum Pending {
+    InitialTargets,
+    CreatedTab { tab: i64 },
+    Attach { target: String, tab: Option<i64> },
+    HistoryForLocation { tab: i64, url: String, session: String, tries: u8 },
+    HistoryMove { tab: i64, forward: bool },
+    Screenshot { tab: i64, path: PathBuf },
+    EvalFind { tab: i64 },
+    ChromeProbe,
+}
+
+struct SettingsState {
+    engines: Vec<&'static str>,
+    engine: &'static str,
+    strict: bool,
+    https_only: bool,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            engines: vec!["Google", "Brave Search", "DuckDuckGo", "Bing"],
+            engine: "Google",
+            strict: false,
+            https_only: false,
+        }
+    }
+}
+
+struct Backend {
+    cdp: Cdp,
+    child: Child,
+    wanted: Receiver<Value>,
+    events: async_channel::Sender<Event>,
+    phone: bool,
+    page_height: f32,
+    targets: HashMap<String, KnownTarget>,
+    tabs: HashMap<i64, String>,
+    sessions: HashMap<String, String>,
+    unbound: VecDeque<String>,
+    creating: VecDeque<i64>,
+    pending: HashMap<i64, Pending>,
+    history_retries: Vec<HistoryRetry>,
+    waiting: Vec<Value>,
+    pending_nav: HashMap<i64, String>,
+    tab_desktop: HashMap<i64, bool>,
+    tab_private: HashMap<i64, bool>,
+    closing: HashSet<String>,
+    next_negative: i64,
+    next_ask: i64,
+    asks: HashMap<i64, (String, String)>,
+    settings: SettingsState,
+    chrome_probed: bool,
+    chrome_sent: bool,
+    active_tab: Option<i64>,
+    shown_due: Vec<(Instant, i64)>,
+    starred: HashSet<i64>,
+    initial_done: bool,
+}
+
+impl Backend {
+    fn new(
+        wanted: Receiver<Value>,
+        events: async_channel::Sender<Event>,
+        mut child: Child,
+        profile: PathBuf,
+        phone: bool,
+        page_height: f32,
+    ) -> io::Result<Self> {
+        let cdp = match connect_browser(&profile, &mut child) {
+            Ok(cdp) => cdp,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let mut backend = Self {
+            cdp,
+            child,
+            wanted,
+            events,
+            phone,
+            page_height,
+            targets: HashMap::new(),
+            tabs: HashMap::new(),
+            sessions: HashMap::new(),
+            unbound: VecDeque::new(),
+            creating: VecDeque::new(),
+            pending: HashMap::new(),
+            history_retries: Vec::new(),
+            waiting: Vec::new(),
+            pending_nav: HashMap::new(),
+            tab_desktop: HashMap::new(),
+            tab_private: HashMap::new(),
+            closing: HashSet::new(),
+            next_negative: -1,
+            next_ask: 1,
+            asks: HashMap::new(),
+            settings: SettingsState::default(),
+            chrome_probed: false,
+            chrome_sent: false,
+            active_tab: None,
+            shown_due: Vec::new(),
+            starred: HashSet::new(),
+            initial_done: false,
+        };
+        if let Ok(id) = backend.cdp.send("Target.getTargets", json!({}), None) {
+            backend.pending.insert(id, Pending::InitialTargets);
+        }
+        Ok(backend)
     }
 
-    #[test]
-    fn reads_what_firefox_says() {
-        assert!(matches!(
-            parse(r#"{"event":"location","tab":1,"url":"https://a.b/","back":true,"forward":false}"#),
-            Some(Event::Location { tab: 1, url, back: true, forward: false, site: None }) if url == "https://a.b/"
-        ));
-        assert!(matches!(
-            parse(r#"{"event":"opened","tab":-1,"from":null}"#),
-            Some(Event::Opened {
-                tab: -1,
-                from: None,
-                popup: false,
-                behind: false
-            })
-        ));
-        assert!(matches!(
-            parse(
-                r#"{"event":"settings","engines":["A","B"],"engine":"B","strict":false,
-                "httpsOnly":true,"version":"1.0"}"#
-            ),
-            Some(Event::Settings(Settings { engines, engine, https_only: true, .. }))
-                if engines.len() == 2 && engine == "B"
-        ));
-        assert!(matches!(
-            parse(
-                r#"{"event":"ask","id":4,"tab":1,"title":"a.b","text":"Sure?","chosen":null,
-                "options":[{"label":"One","value":0}],"buttons":[null,"No"],
-                "fields":[{"label":"Password","value":"","secret":true}],
-                "check":{"label":"Again","on":true}}"#
-            ),
-            Some(Event::Ask(ask))
-                if ask.id == 4 && ask.tab == Some(1) && ask.options.len() == 1
-                    && ask.chosen.is_none() && ask.fields[0].secret
-                    && ask.check.as_ref().is_some_and(|(_, on)| *on)
-                    && ask.buttons[0].is_none() && ask.buttons[1].as_deref() == Some("No")
-        ));
-        assert!(matches!(
-            parse(
-                r#"{"event":"list","list":"history","rows":[{"id":0,"title":"Today","heading":true},
-                {"id":1,"title":"A","detail":"a.b","icon":"recent","end":"close"}]}"#
-            ),
-            Some(Event::List(List::History, rows))
-                if rows[0].heading && rows[1].end == Some(Icon::Close)
-        ));
-        assert!(parse(r#"{"event":"loading","on":false}"#).is_none());
-        assert!(parse("nonsense").is_none());
+    fn send_cmd(&mut self, method: &str, params: Value, session: Option<&str>) -> Option<i64> {
+        match self.cdp.send(method, params, session) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                eprintln!("vector-origin: CDP {method}: {error}");
+                None
+            }
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            loop {
+                match self.wanted.try_recv() {
+                    Ok(request) => {
+                        if self.initial_done {
+                            self.command(request);
+                        } else {
+                            self.waiting.push(request);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.shutdown();
+                        return;
+                    }
+                }
+            }
+            let timeout = if self.shown_due.is_empty() {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(4)
+            };
+            if let Some(message) = self.cdp.try_recv(timeout) {
+                self.message(message);
+            }
+            let now = Instant::now();
+            let mut retries = Vec::new();
+            self.history_retries.retain(|retry| {
+                if retry.at <= now {
+                    retries.push((retry.session.clone(), retry.tab, retry.url.clone(), retry.tries));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (session, tab, url, tries) in retries {
+                if let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(&session)) {
+                    self.pending.insert(id, Pending::HistoryForLocation { tab, url, session, tries });
+                }
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                eprintln!("vector-origin: Brave left: {status}");
+                let _ = self.events.send_blocking(Event::Stopped);
+                return;
+            }
+            let now = Instant::now();
+            let mut due = Vec::new();
+            self.shown_due.retain(|(at, tab)| {
+                if *at <= now {
+                    due.push(*tab);
+                    false
+                } else {
+                    true
+                }
+            });
+            for tab in due {
+                if self.active_tab == Some(tab) {
+                    let _ = self.events.send_blocking(Event::Shown(tab));
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        // Ask Chromium to put its profile down cleanly, then make sure it is
+        // gone before telling the window it may close.
+        let _ = self.cdp.send("Browser.close", json!({}), None);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.events.send_blocking(Event::Stopped);
+    }
+
+    fn send_event(&self, event: Event) {
+        let _ = self.events.send_blocking(event);
+    }
+
+    fn attach_target(&mut self, target_id: &str, tab: Option<i64>) {
+        if let Some(tab) = tab {
+            if self.tabs.contains_key(&tab) && self.tabs.get(&tab).map(String::as_str) != Some(target_id) {
+                return;
+            }
+            self.bind_tab(tab, target_id.to_owned());
+        }
+        let Some(target) = self.targets.get_mut(target_id) else {
+            return;
+        };
+        if let Some(tab) = tab {
+            target.tab = Some(tab);
+        }
+        if target.session.is_some() {
+            if let Some(tab) = tab {
+                self.flush_nav(tab);
+            }
+            return;
+        }
+        if target.attaching {
+            return;
+        }
+        target.attaching = true;
+        let Some(id) = self.send_cmd(
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+            None,
+        ) else {
+            return;
+        };
+        self.pending.insert(
+            id,
+            Pending::Attach {
+                target: target_id.to_owned(),
+                tab,
+            },
+        );
+    }
+
+    fn add_target(&mut self, info: &Value, tab: Option<i64>) -> Option<String> {
+        let target_id = info["targetId"].as_str()?.to_owned();
+        if info["type"].as_str() != Some("page") {
+            return None;
+        }
+        if !self.targets.contains_key(&target_id) {
+            self.targets.insert(
+                target_id.clone(),
+                KnownTarget {
+                    id: target_id.clone(),
+                    title: info["title"].as_str().unwrap_or_default().to_owned(),
+                    url: info["url"].as_str().unwrap_or_default().to_owned(),
+                    tab,
+                    session: None,
+                    attaching: false,
+                    enabled: false,
+                    main_frame: None,
+                    loading: false,
+                    desktop: false,
+                    can_back: false,
+                    can_forward: false,
+                    dialog: None,
+                },
+            );
+        }
+        if let Some(tab) = tab {
+            self.bind_tab(tab, target_id.clone());
+        }
+        self.attach_target(&target_id, tab);
+        Some(target_id)
+    }
+
+    fn bind_tab(&mut self, tab: i64, target_id: String) {
+        if let Some(old) = self.tabs.remove(&tab)
+            && old != target_id
+            && let Some(target) = self.targets.get_mut(&old)
+            && target.tab == Some(tab)
+        {
+            target.tab = None;
+        }
+        self.tabs.insert(tab, target_id.clone());
+        self.unbound.retain(|id| id != &target_id);
+        if let Some(target) = self.targets.get_mut(&target_id) {
+            target.tab = Some(tab);
+        }
+        self.flush_nav(tab);
+    }
+
+    fn flush_nav(&mut self, tab: i64) {
+        let Some(url) = self.pending_nav.remove(&tab) else {
+            return;
+        };
+        let Some(target_id) = self.tabs.get(&tab).cloned() else {
+            self.pending_nav.insert(tab, url);
+            return;
+        };
+        let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone()) else {
+            self.pending_nav.insert(tab, url);
+            return;
+        };
+        let desktop = self.tab_desktop.get(&tab).copied().unwrap_or(false);
+        if let Some(target) = self.targets.get_mut(&target_id) {
+            target.desktop = desktop;
+        }
+        self.send_user_agent(&session, desktop);
+        self.send_cmd(
+            "Page.navigate",
+            json!({ "url": url }),
+            Some(&session),
+        );
+    }
+
+    fn send_user_agent(&mut self, session: &str, desktop: bool) {
+        let ua = if desktop || !self.phone { DESKTOP_UA } else { MOBILE_UA };
+        self.send_cmd(
+            "Emulation.setUserAgentOverride",
+            json!({ "userAgent": ua, "acceptLanguage": "en-US,en;q=0.9", "platform": if desktop || !self.phone { "Linux x86_64" } else { "Linux armv8l" } }),
+            Some(session),
+        );
+        if self.phone && !desktop {
+            self.send_cmd(
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": true, "maxTouchPoints": 5 }),
+                Some(session),
+            );
+        }
+    }
+
+    fn enable_session(&mut self, session: &str, target_id: &str) {
+        let desktop = self.targets.get(target_id).map(|t| t.desktop).unwrap_or(false);
+        let _ = desktop;
+        self.send_cmd("Page.enable", json!({}), Some(session));
+        self.send_cmd("Runtime.enable", json!({}), Some(session));
+        self.send_cmd("Network.enable", json!({}), Some(session));
+        self.send_cmd("Runtime.addBinding", json!({ "name": "__denial" }), Some(session));
+        self.send_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": SCROLL_JS }),
+            Some(session),
+        );
+        self.send_user_agent(session, false);
+        if let Some(target) = self.targets.get_mut(target_id) {
+            target.enabled = true;
+        }
+        if !self.chrome_probed {
+            self.chrome_probed = true;
+            if let Some(id) = self.send_cmd(
+                "Runtime.evaluate",
+                json!({ "expression": "window.innerHeight", "returnByValue": true }),
+                Some(session),
+            ) {
+                self.pending.insert(id, Pending::ChromeProbe);
+            }
+        }
+    }
+
+    fn resolve_url(&self, text: &str) -> (String, bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return ("about:blank".into(), false);
+        }
+        if let Ok(url) = url::Url::parse(text) {
+            if matches!(
+                url.scheme(),
+                "http" | "https" | "file" | "about" | "data" | "ftp"
+            ) {
+                return (url.to_string(), false);
+            }
+        }
+        if !text.contains(char::is_whitespace)
+            && (text.contains('.') || text.starts_with("localhost") || text.contains(':'))
+        {
+            if let Ok(url) = url::Url::parse(&format!("https://{text}")) {
+                if url.host_str().is_some() {
+                    return (url.to_string(), false);
+                }
+            }
+        }
+        let query: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+        let base = match self.settings.engine {
+            "Brave Search" => "https://search.brave.com/search?q=",
+            "DuckDuckGo" => "https://duckduckgo.com/?q=",
+            "Bing" => "https://www.bing.com/search?q=",
+            _ => "https://www.google.com/search?q=",
+        };
+        (format!("{base}{query}"), true)
+    }
+
+    fn command(&mut self, request: Value) {
+        let cmd = request["cmd"].as_str().unwrap_or_default().to_owned();
+        match cmd.as_str() {
+            "load" => {
+                let tab = request["tab"].as_i64().unwrap_or(1);
+                let text = request["text"].as_str().unwrap_or_default().to_owned();
+                let private = request["private"] == true;
+                let desktop = request["desktop"] == true;
+                self.tab_private.insert(tab, private);
+                self.tab_desktop.insert(tab, desktop);
+                let (url, searched) = self.resolve_url(&text);
+                if searched {
+                    self.send_event(Event::Searched(text.clone()));
+                }
+                if self.tabs.contains_key(&tab) {
+                    self.pending_nav.insert(tab, url);
+                    self.flush_nav(tab);
+                } else if let Some(target) = self.unbound.pop_front() {
+                    self.bind_tab(tab, target);
+                    self.pending_nav.insert(tab, url);
+                    self.flush_nav(tab);
+                } else {
+                    self.pending_nav.insert(tab, url);
+                    self.creating.push_back(tab);
+                    let background = self.active_tab != Some(tab);
+                    if let Some(id) = self.send_cmd(
+                        "Target.createTarget",
+                        json!({ "url": "about:blank", "newWindow": false, "background": background }),
+                        None,
+                    ) {
+                        self.pending.insert(id, Pending::CreatedTab { tab });
+                    }
+                }
+            }
+            "select" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                if !self.tabs.contains_key(&tab)
+                    && let Some(target) = self.unbound.pop_front()
+                {
+                    self.bind_tab(tab, target);
+                }
+                self.active_tab = Some(tab);
+                if let Some(target_id) = self.tabs.get(&tab).cloned() {
+                    self.send_cmd("Target.activateTarget", json!({ "targetId": target_id }), None);
+                    let when = Instant::now() + Duration::from_millis(32);
+                    self.shown_due.push((when, tab));
+                }
+            }
+            "close" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                self.pending_nav.remove(&tab);
+                self.tab_desktop.remove(&tab);
+                self.tab_private.remove(&tab);
+                if let Some(target_id) = self.tabs.remove(&tab) {
+                    self.closing.insert(target_id.clone());
+                    if let Some(target) = self.targets.get_mut(&target_id) {
+                        target.tab = None;
+                    }
+                    self.send_cmd("Target.closeTarget", json!({ "targetId": target_id }), None);
+                }
+            }
+            "back" | "forward" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                let forward = cmd == "forward";
+                if let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone())
+                    && let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(&session))
+                {
+                    self.pending.insert(id, Pending::HistoryMove { tab, forward });
+                }
+            }
+            "reload" | "stop" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                if let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone())
+                {
+                    if cmd == "reload" {
+                        self.send_cmd("Page.reload", json!({ "ignoreCache": false }), Some(&session));
+                    } else {
+                        self.send_cmd("Page.stopLoading", json!({}), Some(&session));
+                    }
+                }
+            }
+            "preview" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                let path = PathBuf::from(request["path"].as_str().unwrap_or_default());
+                if let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone())
+                    && let Some(id) = self.send_cmd(
+                        "Page.captureScreenshot",
+                        json!({ "format": "jpeg", "quality": 72, "fromSurface": true, "captureBeyondViewport": false }),
+                        Some(&session),
+                    )
+                {
+                    self.pending.insert(id, Pending::Screenshot { tab, path });
+                }
+            }
+            "find" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                let text = request["text"].as_str().unwrap_or_default();
+                if text.is_empty() {
+                    return;
+                }
+                let before = request["before"] == true;
+                if let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone())
+                {
+                    let expression = format!(
+                        "window.find({}, false, {}, true)",
+                        serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()),
+                        before
+                    );
+                    if let Some(id) = self.send_cmd(
+                        "Runtime.evaluate",
+                        json!({ "expression": expression, "returnByValue": true }),
+                        Some(&session),
+                    ) {
+                        self.pending.insert(id, Pending::EvalFind { tab });
+                    }
+                }
+            }
+            "desktop" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                let on = request["value"] == true;
+                self.tab_desktop.insert(tab, on);
+                if let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone())
+                {
+                    if let Some(target) = self.targets.get_mut(&target_id) {
+                        target.desktop = on;
+                    }
+                    self.send_user_agent(&session, on);
+                    self.send_cmd("Page.reload", json!({ "ignoreCache": false }), Some(&session));
+                }
+            }
+            "star" => {
+                let Some(tab) = request["tab"].as_i64() else {
+                    return;
+                };
+                let on = if self.starred.remove(&tab) {
+                    false
+                } else {
+                    self.starred.insert(tab);
+                    true
+                };
+                self.send_event(Event::Starred { tab, on });
+            }
+            "settings" => self.send_settings(),
+            "set" => {
+                let name = request["name"].as_str().unwrap_or_default();
+                let value = &request["value"];
+                match name {
+                    "engine" => {
+                        if let Some(engine) = value.as_str() {
+                            if let Some(known) = self.settings.engines.iter().find(|e| **e == engine) {
+                                self.settings.engine = known;
+                            }
+                        }
+                    }
+                    "strict" => self.settings.strict = value == true,
+                    "httpsOnly" => self.settings.https_only = value == true,
+                    _ => {}
+                }
+                self.send_settings();
+            }
+            "list" => {
+                let list_name = request["list"].as_str();
+                let list = list_name.and_then(|name| List::from(&json!(name)));
+                if let Some(list) = list {
+                    self.send_event(Event::List(list, Vec::new()));
+                }
+            }
+            "answer" => {
+                let Some(id) = request["id"].as_i64() else {
+                    return;
+                };
+                let Some((session, _kind)) = self.asks.remove(&id) else {
+                    return;
+                };
+                let accept = request["button"].as_i64() == Some(0);
+                let prompt = request["fields"]
+                    .as_array()
+                    .and_then(|fields| fields.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.send_cmd(
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": accept, "promptText": prompt }),
+                    Some(&session),
+                );
+                self.send_event(Event::Unask(id));
+            }
+            "clear" => {
+                let sessions: Vec<String> = self
+                    .targets
+                    .values()
+                    .filter_map(|target| target.session.clone())
+                    .collect();
+                for session in sessions {
+                    self.send_cmd("Network.clearBrowserCookies", json!({}), Some(&session));
+                    self.send_cmd("Network.clearBrowserCache", json!({}), Some(&session));
+                }
+                self.send_event(Event::Cleared);
+            }
+            "leaveFullscreen" => {
+                let sessions: Vec<String> = self
+                    .targets
+                    .values()
+                    .filter_map(|target| target.session.clone())
+                    .collect();
+                for session in sessions {
+                    self.send_cmd(
+                        "Runtime.evaluate",
+                        json!({ "expression": "document.exitFullscreen && document.exitFullscreen()" }),
+                        Some(&session),
+                    );
+                }
+            }
+            "hold" | "share" | "zoom" | "row" | "noticed" | "alert" => {}
+            _ => {}
+        }
+    }
+
+    fn send_settings(&self) {
+        self.send_event(Event::Settings(Settings {
+            engines: self
+                .settings
+                .engines
+                .iter()
+                .map(|engine| SharedString::from(*engine))
+                .collect(),
+            engine: SharedString::from(self.settings.engine),
+            strict: self.settings.strict,
+            https_only: self.settings.https_only,
+            version: SharedString::from("Brave Origin 159"),
+        }));
+    }
+
+    fn message(&mut self, message: Value) {
+        if let Some(id) = message["id"].as_i64() {
+            let pending = self.pending.remove(&id);
+            let error = message.get("error").is_some();
+            self.response(pending, &message["result"], error);
+            return;
+        }
+        let Some(method) = message["method"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let params = &message["params"];
+        let session = message["sessionId"].as_str().map(str::to_owned);
+        match method.as_str() {
+            "Target.targetCreated" => {
+                let info = &params["targetInfo"];
+                if info["type"].as_str() != Some("page") {
+                    return;
+                }
+                let target_id = info["targetId"].as_str().unwrap_or_default().to_owned();
+                if target_id.is_empty() || self.targets.contains_key(&target_id) {
+                    return;
+                }
+                if let Some(tab) = self.creating.pop_front() {
+                    self.add_target(info, Some(tab));
+                } else if let Some(opener) = info["openerId"].as_str() {
+                    let from = self.targets.get(opener).and_then(|t| t.tab);
+                    let tab = self.next_negative;
+                    self.next_negative -= 1;
+                    self.send_event(Event::Opened {
+                        tab,
+                        from,
+                        popup: false,
+                        behind: false,
+                    });
+                    self.add_target(info, Some(tab));
+                } else if self.unbound.is_empty() && self.initial_done {
+                    if let Some(target) = self.add_target(info, None) {
+                        self.unbound.push_back(target);
+                    }
+                }
+            }
+            "Target.targetInfoChanged" => {
+                let info = &params["targetInfo"];
+                if info["type"].as_str() != Some("page") {
+                    return;
+                }
+                let Some(target_id) = info["targetId"].as_str().map(str::to_owned) else {
+                    return;
+                };
+                let title = info["title"].as_str().unwrap_or_default().to_owned();
+                let url = info["url"].as_str().unwrap_or_default().to_owned();
+                let mut send_title = None;
+                if let Some(target) = self.targets.get_mut(&target_id) {
+                    if target.title != title && !title.is_empty() {
+                        target.title = title.clone();
+                        send_title = target.tab.map(|tab| (tab, title));
+                    }
+                    target.url = url;
+                }
+                if let Some((tab, title)) = send_title {
+                    self.send_event(Event::Title { tab, title });
+                }
+            }
+            "Target.targetDestroyed" => {
+                let Some(target_id) = params["targetId"].as_str().map(str::to_owned) else {
+                    return;
+                };
+                let target = self.targets.remove(&target_id);
+                if let Some(target) = target {
+                    if let Some(session) = &target.session {
+                        self.sessions.remove(session);
+                    }
+                    if let Some(tab) = target.tab {
+                        self.tabs.remove(&tab);
+                        if !self.closing.remove(&target_id) {
+                            self.send_event(Event::Closed(tab));
+                        }
+                    } else {
+                        self.closing.remove(&target_id);
+                    }
+                }
+            }
+            "Target.targetCrashed" => {
+                let Some(target_id) = params["targetId"].as_str().map(str::to_owned) else {
+                    return;
+                };
+                let tab = self.targets.get(&target_id).and_then(|t| t.tab);
+                if let Some(tab) = tab {
+                    self.tabs.remove(&tab);
+                    if let Some(target) = self.targets.get_mut(&target_id) {
+                        target.tab = None;
+                        target.session = None;
+                    }
+                    self.send_event(Event::Gone(tab));
+                }
+            }
+            _ => {
+                let Some(session) = session else {
+                    return;
+                };
+                let Some(target_id) = self.sessions.get(&session).cloned() else {
+                    return;
+                };
+                self.session_event(&session, &target_id, method.as_str(), params);
+            }
+        }
+    }
+
+    fn response(&mut self, pending: Option<Pending>, result: &Value, error: bool) {
+        let Some(pending) = pending else {
+            return;
+        };
+
+        if error {
+            match pending {
+                Pending::ChromeProbe => {
+                    if !self.chrome_sent {
+                        self.chrome_sent = true;
+                        self.send_event(Event::Chrome(82.0));
+                    }
+                }
+                Pending::Attach { target, .. } => {
+                    if let Some(target) = self.targets.get_mut(&target) {
+                        target.attaching = false;
+                    }
+                    let _ = target;
+                }
+                Pending::HistoryForLocation { tab, url, session, tries } if tries < 6 => {
+                    self.history_retries.push(HistoryRetry {
+                        at: Instant::now() + Duration::from_millis(120),
+                        tries: tries + 1,
+                        session,
+                        tab,
+                        url,
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
+        match pending {
+            Pending::InitialTargets => {
+                let infos = result["targetInfos"].as_array().cloned().unwrap_or_default();
+                for info in &infos {
+                    if info["type"].as_str() == Some("page") {
+                        if let Some(target_id) = self.add_target(info, None) {
+                            if !self.unbound.contains(&target_id) {
+                                self.unbound.push_back(target_id);
+                            }
+                        }
+                    }
+                }
+                self.initial_done = true;
+                self.send_cmd("Target.setDiscoverTargets", json!({ "discover": true }), None);
+                let waiting = std::mem::take(&mut self.waiting);
+                for request in waiting {
+                    self.command(request);
+                }
+            }
+            Pending::CreatedTab { tab } => {
+                if let Some(target_id) = result["targetId"].as_str().map(str::to_owned) {
+                    if self.creating.iter().position(|t| *t == tab).is_some() {
+                        self.creating.retain(|t| *t != tab);
+                    }
+                    if !self.tabs.contains_key(&tab) {
+                        if self.targets.contains_key(&target_id) {
+                            self.bind_tab(tab, target_id);
+                        } else {
+                            let info = json!({ "targetId": target_id, "type": "page", "title": "", "url": "about:blank" });
+                            self.add_target(&info, Some(tab));
+                        }
+                    }
+                    self.flush_nav(tab);
+                }
+            }
+            Pending::Attach { target, tab } => {
+                let Some(session_id) = result["sessionId"].as_str().map(str::to_owned) else {
+                    if let Some(target) = self.targets.get_mut(&target) {
+                        target.attaching = false;
+                    }
+                    return;
+                };
+                // Events can come as soon as the domains are enabled, so map
+                // the session first; the target's `session` field stays empty
+                // until Page.enable and friends have gone out, or a pending
+                // navigation would race ahead of them.
+                self.sessions.insert(session_id.clone(), target.clone());
+                if let Some(known) = self.targets.get_mut(&target) {
+                    known.attaching = false;
+                    if let Some(tab) = tab {
+                        known.tab = Some(tab);
+                    }
+                }
+                if let Some(tab) = tab {
+                    self.bind_tab(tab, target.clone());
+                }
+                self.enable_session(&session_id, &target);
+                if let Some(known) = self.targets.get_mut(&target) {
+                    known.session = Some(session_id.clone());
+                }
+                if let Some(tab) = self.targets.get(&target).and_then(|known| known.tab) {
+                    if self.active_tab == Some(tab) {
+                        self.send_cmd("Target.activateTarget", json!({ "targetId": target }), None);
+                    }
+                    self.flush_nav(tab);
+                }
+            }
+            Pending::HistoryForLocation { tab, url: wanted, .. } => {
+                let entries = result["entries"].as_array();
+                let index = result["currentIndex"].as_u64().unwrap_or(0) as usize;
+                let url = entries
+                    .and_then(|entries| entries.get(index))
+                    .and_then(|entry| entry["url"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or(wanted);
+                let len = entries.map(Vec::len).unwrap_or(1);
+                let back = index > 0;
+                let forward = index + 1 < len;
+                if let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(target) = self.targets.get_mut(&target_id)
+                {
+                    target.can_back = back;
+                    target.can_forward = forward;
+                }
+                self.send_event(Event::Location {
+                    tab,
+                    url,
+                    site: None,
+                    back,
+                    forward,
+                });
+            }
+            Pending::HistoryMove { tab, forward } => {
+                let entries = result["entries"].as_array();
+                let index = result["currentIndex"].as_u64().unwrap_or(0) as usize;
+                let next = if forward { index + 1 } else { index.wrapping_sub(1) };
+                if let Some(entry) = entries.and_then(|entries| entries.get(next))
+                    && let Some(entry_id) = entry["id"].as_i64()
+                    && let Some(target_id) = self.tabs.get(&tab).cloned()
+                    && let Some(session) = self.targets.get(&target_id).and_then(|t| t.session.clone())
+                {
+                    self.send_cmd(
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": entry_id }),
+                        Some(&session),
+                    );
+                }
+            }
+            Pending::Screenshot { tab, path } => {
+                if let Some(data) = result["data"].as_str() {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                        if let Ok(image) = image::load_from_memory(&bytes) {
+                            let rgba = image.to_rgba8();
+                            let (width, height) = rgba.dimensions();
+                            let new_width = ((width as f32 * 0.5).round() as u32).max(1);
+                            let new_height = ((height as f32 * new_width as f32 / width.max(1) as f32).round() as u32).max(1);
+                            let small = if new_width < width {
+                                image::imageops::resize(&rgba, new_width, new_height, image::imageops::FilterType::Triangle)
+                            } else {
+                                rgba
+                            };
+                            let (width, height) = small.dimensions();
+                            if std::fs::write(&path, small.as_raw()).is_ok() {
+                                self.send_event(Event::Preview { tab, path, width, height });
+                            }
+                        }
+                    }
+                }
+            }
+            Pending::EvalFind { tab } => {
+                let found = result["result"]["value"].as_bool().unwrap_or(false);
+                self.send_event(Event::Found {
+                    tab,
+                    at: if found { 1 } else { 0 },
+                    of: if found { 1 } else { 0 },
+                });
+            }
+            Pending::ChromeProbe => {
+                if !self.chrome_sent {
+                    self.chrome_sent = true;
+                    let inner = result["result"]["value"].as_f64().unwrap_or(0.0) as f32;
+                    let chrome = (self.page_height - inner).clamp(0.0, 250.0);
+                    let chrome = if chrome > 1.0 { chrome } else { 82.0 };
+                    self.send_event(Event::Chrome(chrome));
+                }
+            }
+        }
+    }
+
+    fn session_event(&mut self, session: &str, target_id: &str, method: &str, params: &Value) {
+        let tab = self.targets.get(target_id).and_then(|t| t.tab);
+        match method {
+            "Page.frameNavigated" => {
+                let frame = &params["frame"];
+                if let Some(parent) = frame["parentId"].as_str()
+                    && !parent.is_empty()
+                {
+                    return;
+                }
+                let url = frame["url"].as_str().unwrap_or_default().to_owned();
+                let mut flags = (false, false);
+                if let Some(target) = self.targets.get_mut(target_id) {
+                    target.main_frame = frame["id"].as_str().map(str::to_owned);
+                    target.url = url.clone();
+                    flags = (target.can_back, target.can_forward);
+                }
+                if let Some(tab) = tab {
+                    // Tell the window at once so the address bar never lags
+                    // behind the page; the history query corrects the arrows.
+                    self.send_event(Event::Location {
+                        tab,
+                        url: url.clone(),
+                        site: None,
+                        back: flags.0,
+                        forward: flags.1,
+                    });
+                    if let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(session)) {
+                        self.pending.insert(id, Pending::HistoryForLocation {
+                            tab,
+                            url,
+                            session: session.to_owned(),
+                            tries: 0,
+                        });
+                    }
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                let url = params["url"].as_str().unwrap_or_default().to_owned();
+                let mut flags = (false, false);
+                if let Some(target) = self.targets.get_mut(target_id) {
+                    target.url = url.clone();
+                    flags = (target.can_back, target.can_forward);
+                }
+                if let Some(tab) = tab {
+                    self.send_event(Event::Location {
+                        tab,
+                        url: url.clone(),
+                        site: None,
+                        back: flags.0,
+                        forward: flags.1,
+                    });
+                    if let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(session)) {
+                        self.pending.insert(id, Pending::HistoryForLocation {
+                            tab,
+                            url,
+                            session: session.to_owned(),
+                            tries: 0,
+                        });
+                    }
+                }
+            }
+            "Page.frameStartedLoading" => {
+                let frame = params["frameId"].as_str();
+                let main = self.targets.get(target_id).and_then(|t| t.main_frame.clone());
+                if main.is_none() || frame == main.as_deref() {
+                    if let Some(target) = self.targets.get_mut(target_id) {
+                        if target.main_frame.is_none() {
+                            target.main_frame = frame.map(str::to_owned);
+                        }
+                        if target.loading {
+                            return;
+                        }
+                        target.loading = true;
+                    }
+                    if let Some(tab) = tab {
+                        self.send_event(Event::Loading { tab, on: true });
+                    }
+                }
+            }
+            "Page.frameStoppedLoading" => {
+                let frame = params["frameId"].as_str();
+                let main = self.targets.get(target_id).and_then(|t| t.main_frame.clone());
+                if main.is_none() || frame == main.as_deref() {
+                    if let Some(target) = self.targets.get_mut(target_id) {
+                        if !target.loading {
+                            return;
+                        }
+                        target.loading = false;
+                    }
+                    if let Some(tab) = tab {
+                        self.send_event(Event::Loading { tab, on: false });
+                        let url = self.targets.get(target_id).map(|t| t.url.clone()).unwrap_or_default();
+                        if let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(session)) {
+                            self.pending.insert(id, Pending::HistoryForLocation {
+                                tab,
+                                url,
+                                session: session.to_owned(),
+                                tries: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            "Page.javascriptDialogOpening" => {
+                let kind = params["type"].as_str().unwrap_or("alert").to_owned();
+                let message = params["message"].as_str().unwrap_or_default().to_owned();
+                let url = params["url"].as_str().unwrap_or_default();
+                let title = url::Url::parse(url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let id = self.next_ask;
+                self.next_ask += 1;
+                let mut fields = Vec::new();
+                let buttons = match kind.as_str() {
+                    "prompt" => {
+                        fields.push(Field {
+                            label: SharedString::from(""),
+                            value: params["defaultPrompt"].as_str().unwrap_or_default().to_owned(),
+                            secret: false,
+                        });
+                        vec![None, None]
+                    }
+                    "confirm" => vec![None, None],
+                    _ => vec![None],
+                };
+                let ask = Ask {
+                    id,
+                    tab,
+                    title: SharedString::from(title),
+                    text: SharedString::from(message),
+                    options: Vec::new(),
+                    chosen: None,
+                    fields,
+                    pick: None,
+                    in_field: kind == "prompt",
+                    check: None,
+                    buttons,
+                };
+                self.asks.insert(id, (session.to_owned(), kind));
+                if let Some(target) = self.targets.get_mut(target_id) {
+                    target.dialog = Some(id);
+                }
+                self.send_event(Event::Ask(Box::new(ask)));
+            }
+            "Page.javascriptDialogClosed" => {
+                if let Some(id) = self.targets.get_mut(target_id).and_then(|t| t.dialog.take()) {
+                    self.asks.remove(&id);
+                    self.send_event(Event::Unask(id));
+                }
+            }
+            "Runtime.bindingCalled" => {
+                if params["name"].as_str() == Some("__denial") {
+                    if let Ok(payload) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or_default()) {
+                        if payload["event"].as_str() == Some("scroll") {
+                            if let Some(tab) = tab {
+                                self.send_event(Event::Scrolled {
+                                    tab,
+                                    away: payload["away"].as_bool().unwrap_or(false),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
