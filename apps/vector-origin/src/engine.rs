@@ -4,10 +4,11 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::net::{TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -299,7 +300,7 @@ impl Engine {
         events: async_channel::Sender<Event>,
         page_height: f32,
     ) -> io::Result<Self> {
-        let (child, profile, engine_version) = launch_brave(sockets, phone)?;
+        let (child, profile, engine_version, debug_port) = launch_brave(sockets, phone)?;
         let (requests, wanted) = channel::<Value>();
         let (gone, running) = async_channel::bounded(1);
         std::thread::Builder::new()
@@ -313,6 +314,7 @@ impl Engine {
                     phone,
                     page_height,
                     engine_version,
+                    debug_port,
                 ) {
                     Ok(mut backend) => backend.run(),
                     Err(error) => {
@@ -559,7 +561,7 @@ fn brave_program() -> io::Result<EngineBinary> {
 /// Starts Brave Origin on our private display, with an isolated profile and
 /// remote debugging. The profile is marked as past Brave Origin's first-run
 /// page, so the window is the normal Chromium window from the first frame.
-fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf, String)> {
+fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf, String, u16)> {
     let data = data_directory()?;
     std::fs::create_dir_all(&data)?;
     let profile = data.join("brave-profile");
@@ -593,11 +595,18 @@ fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf, 
     let program = engine.program.clone();
     let log = std::fs::File::create(data.join("brave.log"))?;
     let log_err = log.try_clone()?;
+    // A fixed local port, not 0: Chromium treats --remote-debugging-port=0
+    // as an automation session and exposes navigator.webdriver = true, which
+    // makes Google refuse to sign in. Pick a free port ourselves instead.
+    let debug_port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.local_addr()?.port()
+    };
     let mut command = Command::new(&program);
     command
         .arg("--ozone-platform=wayland")
         .arg(format!("--user-data-dir={}", profile.display()))
-        .arg("--remote-debugging-port=0")
+        .arg(format!("--remote-debugging-port={debug_port}"))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
@@ -616,23 +625,61 @@ fn launch_brave(sockets: &Sockets, _phone: bool) -> io::Result<(Child, PathBuf, 
         .stderr(Stdio::from(log_err));
     command
         .spawn()
-        .map(|child| (child, profile, engine.label))
+        .map(|child| (child, profile, engine.label, debug_port))
         .map_err(|error| io::Error::other(format!("{}: {error}", program.display())))
 }
 
-fn connect_browser(profile: &Path, child: &mut Child) -> io::Result<Cdp> {
-    let file = profile.join("DevToolsActivePort");
+fn devtools_path(port: u16) -> io::Result<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_millis(800)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(800)))?;
+    write!(
+        stream,
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if !line.contains(" 200") {
+        return Err(io::Error::other(format!(
+            "DevTools HTTP: {}",
+            line.trim()
+        )));
+    }
+    let mut length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(io::Error::other("DevTools HTTP ended early"));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body)?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|error| io::Error::other(format!("DevTools version: {error}")))?;
+    let ws = value["webSocketDebuggerUrl"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("DevTools offered no browser socket"))?;
+    let url = url::Url::parse(ws).map_err(io::Error::other)?;
+    Ok(url.path().to_owned())
+}
+
+fn connect_browser(child: &mut Child, port: u16) -> io::Result<Cdp> {
     let start = Instant::now();
     loop {
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            let mut lines = text.lines();
-            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
-                if let Ok(port) = port.trim().parse::<u16>() {
-                    if let Ok(cdp) = Cdp::connect(port, path.trim()) {
-                        return Ok(cdp);
-                    }
-                }
-            }
+        if let Ok(path) = devtools_path(port)
+            && let Ok(cdp) = Cdp::connect(port, &path)
+        {
+            return Ok(cdp);
         }
         if let Some(status) = child.try_wait()? {
             return Err(io::Error::other(format!(
@@ -746,25 +793,35 @@ const SCROLL_JS: &str = r#"
 /// the screen metrics in step with the window they belong to.
 const SCREEN_JS: &str = r#"
 (() => {
+  // YouTube's picture-in-picture heuristic compares the window area with the
+  // screen area. Chromium's Wayland screen here reports a bogus desktop size,
+  // so only on YouTube do we make the screen follow the window. Keep this off
+  // Google's sign-in pages (and other sites): Google's anti-automation check
+  // notices a replaced Screen.prototype and rejects sign-in.
   try {
-    const width = () => Math.round(Math.max(window.innerWidth || 0, window.outerWidth || 0));
-    const height = () => Math.round(Math.max(window.innerHeight || 0, window.outerHeight || 0));
-    const props = {
-      width,
-      height,
-      availWidth: width,
-      availHeight: height,
-      availLeft: () => 0,
-      availTop: () => 0,
-    };
-    for (const [key, get] of Object.entries(props)) {
-      try {
-        Object.defineProperty(Screen.prototype, key, {
-          configurable: true,
-          enumerable: true,
-          get,
-        });
-      } catch {}
+    const host = location.hostname.toLowerCase();
+    const video = host === 'youtube.com' || host.endsWith('.youtube.com')
+      || host === 'youtu.be' || host.endsWith('.youtu.be');
+    if (video) {
+      const width = () => Math.round(Math.max(window.innerWidth || 0, window.outerWidth || 0));
+      const height = () => Math.round(Math.max(window.innerHeight || 0, window.outerHeight || 0));
+      const props = {
+        width,
+        height,
+        availWidth: width,
+        availHeight: height,
+        availLeft: () => 0,
+        availTop: () => 0,
+      };
+      for (const [key, get] of Object.entries(props)) {
+        try {
+          Object.defineProperty(Screen.prototype, key, {
+            configurable: true,
+            enumerable: true,
+            get,
+          });
+        } catch {}
+      }
     }
   } catch {}
 })();
@@ -1037,8 +1094,9 @@ impl Backend {
         phone: bool,
         page_height: f32,
         engine_version: String,
+        debug_port: u16,
     ) -> io::Result<Self> {
-        let cdp = match connect_browser(&profile, &mut child) {
+        let cdp = match connect_browser(&mut child, debug_port) {
             Ok(cdp) => cdp,
             Err(error) => {
                 let _ = child.kill();
@@ -1681,13 +1739,56 @@ impl Backend {
     }
 
     fn send_user_agent(&mut self, session: &str, desktop: bool) {
-        let ua = if desktop || !self.phone { DESKTOP_UA } else { MOBILE_UA };
+        let mobile = self.phone && !desktop;
+        let ua = if mobile { MOBILE_UA } else { DESKTOP_UA };
+        let brands = json!([
+            { "brand": "Not_A Brand", "version": "24" },
+            { "brand": "Chromium", "version": "159" },
+            { "brand": "Google Chrome", "version": "159" }
+        ]);
+        let full_versions = json!([
+            { "brand": "Not_A Brand", "version": "24.0.0.0" },
+            { "brand": "Chromium", "version": "159.0.0.0" },
+            { "brand": "Google Chrome", "version": "159.0.0.0" }
+        ]);
+        let metadata = if mobile {
+            json!({
+                "brands": brands,
+                "fullVersionList": full_versions,
+                "fullVersion": "159.0.0.0",
+                "platform": "Android",
+                "platformVersion": "16",
+                "architecture": "",
+                "model": "Pixel 7 Pro",
+                "mobile": true,
+                "bitness": "",
+                "wow64": false
+            })
+        } else {
+            json!({
+                "brands": brands,
+                "fullVersionList": full_versions,
+                "fullVersion": "159.0.0.0",
+                "platform": "Linux",
+                "platformVersion": "",
+                "architecture": "x86_64",
+                "model": "",
+                "mobile": false,
+                "bitness": "64",
+                "wow64": false
+            })
+        };
         self.send_cmd(
             "Emulation.setUserAgentOverride",
-            json!({ "userAgent": ua, "acceptLanguage": "en-US,en;q=0.9", "platform": if desktop || !self.phone { "Linux x86_64" } else { "Linux armv8l" } }),
+            json!({
+                "userAgent": ua,
+                "acceptLanguage": "en-US,en;q=0.9",
+                "platform": if mobile { "Linux armv8l" } else { "Linux x86_64" },
+                "userAgentMetadata": metadata
+            }),
             Some(session),
         );
-        if self.phone && !desktop {
+        if mobile {
             self.send_cmd(
                 "Emulation.setTouchEmulationEnabled",
                 json!({ "enabled": true, "maxTouchPoints": 5 }),

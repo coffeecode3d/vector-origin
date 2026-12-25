@@ -110,6 +110,16 @@ browsers, which run smoothly on the same phone.
   video/canvas every 400 ms on busy pages (bounded checks while loading, then
   a low-frequency capped scan), removing steady layout reads while scrolling
   heavy feeds.
+- **Google sign-in works**: Chromium exposes `navigator.webdriver = true` when
+  launched with `--remote-debugging-port=0` (and shows an unsupported-flag
+  infobar for the blink-feature workaround), and Google's sign-in rejects
+  pages with automation signals or a replaced `Screen.prototype`/
+  `Navigator.prototype`. The engine now picks a real free port for DevTools,
+  supplies matching User-Agent Client Hints metadata
+  (`navigator.userAgentData`), and applies the YouTube screen-metrics shim
+  only on YouTube (not on Google accounts). `navigator.webdriver` is false
+  natively with its original getter and no infobar; tested with a throwaway
+  Google account id — it moves past the browser check.
 - **True HTML5 fullscreen**: the page script reports `fullscreenchange` from
   the top frame; the app toggles its own window fullscreen, hides the bar and
   gives the page the whole screen. `page.rs` now tracks Chromium's fullscreen
