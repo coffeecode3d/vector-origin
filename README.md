@@ -54,19 +54,44 @@ browsers, which run smoothly on the same phone.
   Vector bar, JS alert/confirm/prompt sheets, find, desktop-site UA toggle,
   clear data, settings, and basic lists. Brave is closed cleanly via
   `Browser.close` when the window closes.
+- **Page + bar layering**: the browser page fills the window from the
+  status bar down and stays there; the Vector bar floats over it and slides
+  away on scroll without resizing or relaying out Chromium (no more resize
+  spike each scroll transition). The page's Wayland input region leaves the
+  bar strip to Vector and goes empty while a sheet/menu covers it.
+- **Lists**: bookmarks (`bookmarks.json`), history (`history.json`),
+  downloads (CDP download events into `~/Downloads`, with progress and
+  cancel), passwords (`passwords.json`, form capture prompt + autofill), and
+  extensions (reads installed `Default/Extensions` manifests, resolves
+  `_MSG_*` localized names such as Bitwarden, opens the extension popup or
+  options page in a new tab).
+- **Playback fix**: Chromium's Wayland screen reported a dummy 1920x1080
+  desktop while the window was the phone's portrait size; YouTube's
+  picture-in-picture heuristic saw a tiny window and paused playback after
+  ~0.3 s. A document-start shim keeps `screen` metrics in step with the
+  window, so Shorts keep playing after swipes and normal videos stay playing
+  after play/pause. (Debugged by tracing YouTube's `pauseVideo` stack via
+  CDP.)
+- **Settings/About** now reads `Vector Origin 0.6.0` / `Engine: Brave
+  Origin · Chromium 159` instead of Firefox.
+- Swipe-to-close tab cards (threshold/flick + spring-back); tapping outside
+  the bottom menu sheet dismisses it.
 - Verified live on the Pixel 7 Pro: loading `https://example.org/`, tapping
   its Learn More link to iana.org with the address bar following, opening a
   new tab from the tabs grid, loading Wikipedia from a suggestion, tab
-  previews, and switching back to the first tab. The app launches from the
-  launcher entry `org.denialwm.VectorOrigin.desktop`.
+  previews, switching tabs, YouTube Shorts autoplay after swipes, normal
+  YouTube play/resume staying playing, opening Bitwarden from Extensions,
+  and the About screen. The app launches from the launcher entry
+  `org.denialwm.VectorOrigin.desktop`.
 
 Still to do / known limits:
 
-- Lists (bookmarks/history/downloads/passwords/extensions) return empty for
-  now; bookmarks/star state is in-memory; zoom/find counts are basic;
-  private tabs are not isolated in a separate Chromium context yet.
+- Private tabs are not isolated in a separate Chromium context yet.
+- Bookmarks/history/passwords are stored in local JSON files rather than
+  Chromium's native profile stores; extension management is list + open
+  (not install/remove).
 - No favicon fetching (cards use site defaults); permissions/site dialogs
-  and file pickers not wired to Vector sheets yet.
+  and file pickers are not wired to Vector sheets yet.
 - Extra smoothing animations and fine polish on top of Vector5's existing
   transitions are still to come.
 

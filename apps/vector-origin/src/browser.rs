@@ -181,6 +181,9 @@ pub struct Browser {
     pub(crate) shuffle: Option<Shuffle>,
     /// A tab card being swiped sideways in the tabs grid.
     pub(crate) swipe: Option<CardSwipe>,
+    /// The input top strip last given to the page.
+    page_input_top: f32,
+    page_input_blocked: bool,
     /// How far the bar went for the page: 0 it is there, 1 it is gone.
     away: Spring,
     /// The page has the bar's room too, which is over the window's edge until
@@ -361,6 +364,8 @@ impl Browser {
             arrived: look.tween(0),
             shuffle: None,
             swipe: None,
+            page_input_top: -1.0,
+            page_input_blocked: false,
             away: look.spring(springs::SETTLE, 0.0),
             dialog: look.spring(springs::SETTLE, 0.0),
             grown: false,
@@ -819,7 +824,13 @@ impl Browser {
                     }
                     self.open(&url, window, cx);
                 }
-                How::NewTab | How::Private => self.open_beside(&url, how == How::Private, cx),
+                How::NewTab | How::Private => {
+                    self.open_beside(&url, how == How::Private, cx);
+                }
+                How::NewTabFront => {
+                    let id = self.open_beside(&url, false, cx);
+                    self.select(id, window, cx);
+                }
             },
             Event::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1287,13 +1298,14 @@ impl Browser {
     }
 
     /// Opens an address in a new tab, which stays behind this one.
-    fn open_beside(&mut self, url: &str, private: bool, cx: &mut Context<Self>) {
+    fn open_beside(&mut self, url: &str, private: bool, cx: &mut Context<Self>) -> i64 {
         let at = self
             .tabs
             .iter()
             .position(|tab| tab.id == self.current)
             .map_or(self.tabs.len(), |at| at + 1);
-        let mut tab = Tab::new(self.next_tab, url);
+        let id = self.next_tab;
+        let mut tab = Tab::new(id, url);
         self.next_tab += 1;
         tab.private = private;
         tab.live = true;
@@ -1305,6 +1317,7 @@ impl Browser {
         self.tabs.insert(at, tab);
         self.tabs_changed(cx);
         cx.notify();
+        id
     }
 
     /// Says something at the bottom for a few seconds.
@@ -1643,9 +1656,6 @@ impl Browser {
             self.reset_bar();
         }
         if self.away.at_rest() && self.away.value() == 0.0 {
-            if let Some(page) = &mut self.page {
-                page.shift(0);
-            }
             return;
         }
         self.away.advance(Instant::now());
@@ -1653,10 +1663,7 @@ impl Browser {
         if self.away.at_rest() && self.away.target() == 0.0 {
             self.grown = false;
         }
-        let shift = self.bar_shift();
-        if let Some(page) = &mut self.page {
-            page.shift(shift);
-        }
+        let _ = self.bar_shift();
     }
 
     /// How far up the page is for the bar that went, in the screen's units:
@@ -2142,24 +2149,15 @@ impl Browser {
         self.status_top + INSET + self.strip() + GROUP_HEIGHT + INSET
     }
 
-    /// Where the page goes, under the bar and down to the window's edge, in
-    /// the screen's units.
+    /// Where the page goes: from under the status bar all the way down, so
+    /// pages lay out and play at their full height with our bar over them and
+    /// nothing resizes as the bar slides away.
     fn page_rect(&self, window: &Window) -> Rect {
         let zoom = gpui::app_zoom();
         let size = window.viewport_size();
-        let top = if self.fullscreen {
-            0.0
-        } else {
-            self.page_top()
-        };
+        let top = if self.fullscreen { 0.0 } else { self.status_top };
         let top = (top * zoom).round() as i32;
-        // Keep the page surface its full height whether the bar is up or
-        // away. Resizing Firefox's window when the bar hides or returns makes
-        // it lay out and paint the whole page again, stalling the first
-        // frames of every scroll. The bar away shifts it up instead; when
-        // the bar is up its last BAR hangs below the screen.
-        let room = if self.fullscreen || !self.grown { 0.0 } else { BAR };
-        let bottom = f32::from(size.height) + room - self.keyboard.over_page();
+        let bottom = f32::from(size.height) - self.keyboard.over_page();
         Rect {
             x: 0,
             y: top,
@@ -2466,7 +2464,9 @@ impl Browser {
         }
         let over_page = self.over_page();
         if let Some(page) = &mut self.page {
-            page.cover(self.sheet.is_some() || self.tray.is_some() || over_page);
+            // The page always lies under our window now: the bar floats over
+            // it, and it never has to move or resize.
+            page.cover(true);
             // A field that loses the keyboard gives up its question.
             let asks = |sheet: &Sheet| !sheet.ask.in_field;
             page.type_here(
@@ -2821,9 +2821,27 @@ impl Render for Browser {
         {
             page.place(rect);
         }
-        // Where the page is under the window, it shows through it.
-        let through = (self.sheet.is_some() || self.tray.is_some() || self.over_page())
-            && self.page.as_ref().is_some_and(Page::shown);
+        // The page is always under the window, so our UI can float over it.
+        let page_shown = self.page.as_ref().is_some_and(Page::shown);
+        let through = page_shown;
+        let overlay = self.sheet.is_some() || self.tray.is_some() || self.over_page();
+        let zoom_now = gpui::app_zoom();
+        let input_top = if self.away.at_rest() {
+            if self.away.target() == 1.0 || self.fullscreen {
+                0.0
+            } else {
+                BAR * zoom_now
+            }
+        } else {
+            self.page_input_top
+        };
+        if (input_top - self.page_input_top).abs() > 0.5 || overlay != self.page_input_blocked {
+            self.page_input_top = input_top;
+            self.page_input_blocked = overlay;
+            if let Some(page) = &mut self.page {
+                page.set_input_region(input_top, overlay);
+            }
+        }
         let columns = Self::columns(window);
         if self.columns != columns {
             self.columns = columns;
@@ -2845,7 +2863,7 @@ impl Render for Browser {
         let zoom = gpui::app_zoom();
         let place = |side: i32| px(side as f32 / zoom);
         let place = Bounds::new(
-            gpui::point(place(rect.x), place(rect.y + self.bar_shift())),
+            gpui::point(place(rect.x), place(rect.y)),
             gpui::size(place(rect.width), place(rect.height)),
         );
         // How much of the tabs shows: all, none, or as the zoom has it.

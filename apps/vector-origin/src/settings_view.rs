@@ -1,5 +1,5 @@
-//! The settings. Firefox keeps them: a change is asked of it, and the screen
-//! shows what it answers.
+//! The settings. The browser keeps them: a change is asked of it, and the
+//! screen shows what it answers.
 
 use denial_look::mobile::{CONTENT_EDGE, GESTURE_INSET, ISLAND_GAP, TOUCH};
 use denial_look::{PRESSED_FILL, motion};
@@ -19,7 +19,7 @@ const PAD: f32 = 16.0;
 impl Browser {
     pub(crate) fn settings_screen(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(settings) = &self.settings else {
-            // Firefox is still starting.
+            // The engine is still starting.
             return div().into_any_element();
         };
         let separator = color(
@@ -136,10 +136,10 @@ impl Browser {
 
         let about_rows = [
             (
-                "Vector5 Beta",
+                "Vector Origin",
                 SharedString::from(env!("CARGO_PKG_VERSION")),
             ),
-            ("Firefox", settings.version.clone()),
+            ("Engine", settings.version.clone()),
         ]
         .into_iter()
         .map(|(name, version)| {

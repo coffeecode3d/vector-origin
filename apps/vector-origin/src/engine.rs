@@ -183,6 +183,8 @@ pub enum How {
     Here,
     NewTab,
     Private,
+    /// A new tab beside this one, brought into sight.
+    NewTabFront,
 }
 
 /// A question for the person. See content/asks.js.
@@ -598,6 +600,38 @@ const SCROLL_JS: &str = r#"
 })();
 "#;
 
+/// Chromium's Wayland screen reports a fixed landscape desktop size, while
+/// its window is the phone's portrait screen. Sites that compare the window's
+/// area with the screen's (YouTube's picture-in-picture detector) then believe
+/// the page is in a tiny picture-in-picture window and pause playback. Keep
+/// the screen metrics in step with the window they belong to.
+const SCREEN_JS: &str = r#"
+(() => {
+  try {
+    const width = () => Math.round(Math.max(window.innerWidth || 0, window.outerWidth || 0));
+    const height = () => Math.round(Math.max(window.innerHeight || 0, window.outerHeight || 0));
+    const props = {
+      width,
+      height,
+      availWidth: width,
+      availHeight: height,
+      availLeft: () => 0,
+      availTop: () => 0,
+    };
+    for (const [key, get] of Object.entries(props)) {
+      try {
+        Object.defineProperty(Screen.prototype, key, {
+          configurable: true,
+          enumerable: true,
+          get,
+        });
+      } catch {}
+    }
+  } catch {}
+})();
+"#;
+
+
 struct KnownTarget {
     id: String,
     title: String,
@@ -654,6 +688,7 @@ enum ListAction {
     History { index: usize },
     Password { index: usize },
     Download { index: usize },
+    Extension { url: String },
 }
 
 enum PendingAnswer {
@@ -731,6 +766,45 @@ struct Backend {
     list_items: Vec<ListAction>,
 }
 
+
+/// A manifest string with `__MSG_key__` placeholders looked up in the
+/// extension's default locale, as Chromium itself displays them.
+fn localized(folder: &Path, manifest: &Value, raw: &str) -> String {
+    let Some(key) = raw
+        .strip_prefix("__MSG_")
+        .and_then(|rest| rest.strip_suffix("__"))
+    else {
+        return raw.to_owned();
+    };
+    let locale = manifest["default_locale"].as_str().unwrap_or("en");
+    for name in [locale, "en", "en_US"] {
+        let path = folder.join("_locales").join(name).join("messages.json");
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(messages) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(text) = messages
+            .get(key)
+            .and_then(|entry| entry["message"].as_str())
+        {
+            return text.to_owned();
+        }
+        if let Some(found) = messages.as_object().and_then(|map| {
+            map.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .and_then(|(_, entry)| entry["message"].as_str())
+        }) {
+            return found.to_owned();
+        }
+    }
+    manifest["short_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(raw)
+        .to_owned()
+}
 
 fn save_json(path: &Path, value: &Value) {
     if let Some(parent) = path.parent() {
@@ -1161,7 +1235,8 @@ impl Backend {
 }})();
 "#
         );
-        format!("{SCROLL_JS}
+        format!("{SCREEN_JS}
+{SCROLL_JS}
 {autofill}")
     }
 
@@ -1289,7 +1364,7 @@ impl Backend {
                 }
             }
             List::Extensions => {
-                // Chromium user extensions, if any are unpacked in the profile.
+                // Chromium user extensions installed in the profile.
                 let root = self.data_dir.join("brave-profile/Default/Extensions");
                 let mut found = Vec::new();
                 if let Ok(dirs) = std::fs::read_dir(&root) {
@@ -1297,24 +1372,39 @@ impl Backend {
                         if !dir.file_type().is_ok_and(|t| t.is_dir()) {
                             continue;
                         }
+                        let id = dir.file_name().to_string_lossy().into_owned();
                         if let Ok(versions) = std::fs::read_dir(dir.path()) {
                             for version in versions.flatten() {
-                                let manifest = version.path().join("manifest.json");
+                                let folder = version.path();
+                                let manifest = folder.join("manifest.json");
                                 let Ok(bytes) = std::fs::read(&manifest) else {
                                     continue;
                                 };
                                 let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
                                     continue;
                                 };
-                                let name = value["name"].as_str().unwrap_or("Extension").to_owned();
+                                let raw = value["name"].as_str().unwrap_or("Extension").to_owned();
+                                let name = localized(&folder, &value, &raw);
                                 let version = value["version"].as_str().unwrap_or("").to_owned();
-                                found.push((name, version));
+                                let page = value["action"]["default_popup"]
+                                    .as_str()
+                                    .or_else(|| value["browser_action"]["default_popup"].as_str())
+                                    .or_else(|| value["options_ui"]["page"].as_str())
+                                    .or_else(|| value["options_page"].as_str());
+                                let url = match page {
+                                    Some(page) => format!(
+                                        "chrome-extension://{id}/{}",
+                                        page.trim_start_matches('/')
+                                    ),
+                                    None => format!("chrome://extensions/?id={id}"),
+                                };
+                                found.push((name, version, url));
                                 break;
                             }
                         }
                     }
                 }
-                for (index, (name, version)) in found.into_iter().enumerate() {
+                for (name, version, url) in found {
                     if !matches(&name, &version) {
                         continue;
                     }
@@ -1327,8 +1417,7 @@ impl Backend {
                         progress: None,
                         heading: false,
                     });
-                    actions.push(ListAction::None);
-                    let _ = index;
+                    actions.push(ListAction::Extension { url });
                 }
             }
         }
@@ -1503,6 +1592,7 @@ impl Backend {
             if matches!(
                 url.scheme(),
                 "http" | "https" | "file" | "about" | "data" | "ftp"
+                    | "chrome-extension" | "chrome" | "brave"
             ) {
                 return (url.to_string(), false);
             }
@@ -1843,6 +1933,14 @@ impl Backend {
                             self.refresh_list();
                         }
                     }
+                    ListAction::Extension { url } => {
+                        if action == "open" {
+                            self.send_event(Event::Open {
+                                url,
+                                how: How::NewTabFront,
+                            });
+                        }
+                    }
                 }
             }
             "answer" => {
@@ -2006,7 +2104,7 @@ impl Backend {
             engine: SharedString::from(self.settings.engine),
             strict: self.settings.strict,
             https_only: self.settings.https_only,
-            version: SharedString::from("Brave Origin 159"),
+            version: SharedString::from("Brave Origin · Chromium 159"),
         }));
     }
 

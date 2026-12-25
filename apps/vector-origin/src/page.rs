@@ -102,8 +102,9 @@ enum Command {
     Show(bool),
     /// Keys and text are for our window, not for Firefox.
     KeepKeys(bool),
-    /// Whether the page takes no touches because our own sheet is over it.
-    BlockInput(bool),
+    /// The part of the page that takes touches: the top `top` surface units
+    /// are left to our window's bar, or all of it when `blocked` by a sheet.
+    InputRegion { top: f32, blocked: bool },
     /// How much of the top of the browser's window is its own UI, in surface
     /// units; it is cropped out so only the page shows.
     Chrome(f32),
@@ -130,6 +131,8 @@ pub struct Page {
     covered: bool,
     shifted: i32,
     keys_kept: bool,
+    input_top: f32,
+    input_blocked: bool,
     pressed: Arc<Mutex<Pointed>>,
 }
 
@@ -188,6 +191,8 @@ impl Page {
             covered: false,
             shifted: 0,
             keys_kept: false,
+            input_top: -1.0,
+            input_blocked: false,
             pressed,
         })
     }
@@ -238,10 +243,6 @@ impl Page {
         if let Err(error) = stacking.host.send_request(request, None, None) {
             eprintln!("vector-origin: moving the page: {error}");
         }
-        // The page must not take touches meant for what is over it. Its
-        // surface takes none while covered and all again once it is back on
-        // top.
-        self.send(Command::BlockInput(covered));
     }
 
     /// Moves the page by `y` from where `place` puts it. As with `cover`, the
@@ -273,6 +274,18 @@ impl Page {
     /// surface units; it is cropped out so only the page shows.
     pub fn set_chrome(&mut self, chrome: f32) {
         self.send(Command::Chrome(chrome));
+    }
+
+    /// Sets which part of the page takes touches: the top `top` units belong
+    /// to our own bar, or the whole page takes none while `blocked` by a sheet.
+    pub fn set_input_region(&mut self, top: f32, blocked: bool) {
+        let top = top.max(0.0);
+        if (self.input_top - top).abs() < 0.5 && self.input_blocked == blocked {
+            return;
+        }
+        self.input_top = top;
+        self.input_blocked = blocked;
+        self.send(Command::InputRegion { top, blocked });
     }
 
     /// Whether what is typed is ours, not Firefox's.
@@ -457,6 +470,9 @@ struct Display {
     hidden_holder_modifier: client::ObjectId,
     toplevels: Vec<Toplevel>,
     rect: Rect,
+    /// The input region: empty when blocked, otherwise from `input_top` down.
+    input_top: f32,
+    input_blocked: bool,
     /// The browser's own window chrome, in surface units, cropped from the top.
     chrome: f32,
     surface_viewport: HashMap<server::ObjectId, server::ObjectId>,
@@ -643,6 +659,12 @@ impl Display {
     /// A request of Firefox's to Denial.
     fn pass_on(&mut self, handle: &Handle, mut request: ServerMessage) -> Option<Role> {
         let interface = request.sender_id.interface();
+        if interface.name == "wl_surface" && request.opcode == 5 {
+            // Chromium sets its own input region (a whole-window one); the
+            // proxy keeps the region because the page lies under our bar and
+            // sheets. Dropping the request is not creating an object.
+            return None;
+        }
         if interface.name == "wp_viewporter" && request.opcode == 1
             && let Some(viewport) = new_id(&request)
             && let Some(Argument::Object(surface)) = request.args.get(1)
@@ -771,6 +793,8 @@ impl Display {
                     modifier,
                     fullscreen: false,
                 });
+                let (top, blocked) = (self.input_top, self.input_blocked);
+                self.set_input_region(top, blocked);
                 self.lay_out(handle);
                 if self.typed_in() {
                     self.give_focus(handle);
@@ -856,28 +880,56 @@ impl Display {
         self.move_focus(typed_in, handle);
     }
 
-    /// Gives the browser's surfaces an empty input region while our own sheet
-    /// or menu is over the page, and their whole surface again afterwards.
-    fn block_input(&mut self, blocked: bool) {
+    /// Sets the input region of every browser surface: empty while our sheet
+    /// or menu is over it, otherwise from `top` down so the Vector bar keeps
+    /// the top strip.
+    fn set_input_region(&mut self, top: f32, blocked: bool) {
+        self.input_top = top.max(0.0);
+        self.input_blocked = blocked;
         for toplevel in &self.toplevels {
             let Some(host) = self.to_host.get(&toplevel.surface).cloned() else {
                 continue;
             };
-            if blocked {
-                if self.compositor.is_null() {
-                    continue;
-                }
-                let region = self.request(
-                    &self.compositor,
-                    1, // wl_compositor.create_region
-                    [Argument::NewId(client::ObjectId::null())],
-                );
-                self.request(&host, 5, [Argument::Object(region.clone())]); // set_input_region
-                self.request(&region, 0, []); // destroy
-            } else {
-                self.request(&host, 5, [Argument::Object(client::ObjectId::null())]);
+            if self.compositor.is_null() {
+                continue;
             }
+            let region = self.request(
+                &self.compositor,
+                1, // wl_compositor.create_region
+                [Argument::NewId(client::ObjectId::null())],
+            );
+            if !blocked {
+                let y = top.round() as i32;
+                let height = (self.rect.height - y).max(1);
+                if self.rect.width > 0 {
+                    self.request(
+                        &region,
+                        1, // wl_region.add
+                        [
+                            Argument::Int(0),
+                            Argument::Int(y),
+                            Argument::Int(self.rect.width),
+                            Argument::Int(height),
+                        ],
+                    );
+                }
+            } else {
+                // A rectangle outside the surface: some compositors treat a
+                // region with no rectangles as unset rather than empty.
+                self.request(
+                    &region,
+                    1,
+                    [
+                        Argument::Int(self.rect.width + 1000),
+                        Argument::Int(0),
+                        Argument::Int(1),
+                        Argument::Int(1),
+                    ],
+                );
+            }
+            self.request(&host, 5, [Argument::Object(region.clone())]); // set_input_region
             self.request(&host, 6, []); // commit
+            self.request(&region, 0, []); // destroy after the commit copies it
         }
     }
 
@@ -1374,6 +1426,8 @@ fn run(
         hidden_holder_modifier: null(),
         toplevels: Vec::new(),
         rect: place.rect,
+        input_top: 0.0,
+        input_blocked: false,
         chrome: 0.0,
         surface_viewport: HashMap::new(),
         viewport_surface: HashMap::new(),
@@ -1468,15 +1522,19 @@ fn run(
                         display.rect = rect;
                         display.lay_out(&handle);
                         display.apply_viewports();
+                        let (top, blocked) = (display.input_top, display.input_blocked);
+                        display.set_input_region(top, blocked);
                     }
                     Command::Chrome(chrome) => {
                         display.chrome = chrome.max(0.0);
                         display.lay_out(&handle);
                         display.apply_viewports();
+                        let (top, blocked) = (display.input_top, display.input_blocked);
+                        display.set_input_region(top, blocked);
                     }
                     Command::Show(shown) => display.show(shown, &handle),
                     Command::KeepKeys(kept) => display.keep_keys(kept, &handle),
-                    Command::BlockInput(blocked) => display.block_input(blocked),
+                    Command::InputRegion { top, blocked } => display.set_input_region(top, blocked),
                     Command::Quit => {
                         display.show(false, &handle);
                         let _ = host.flush();
