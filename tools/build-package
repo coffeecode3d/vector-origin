@@ -180,7 +180,9 @@ def main():
         pkginfo_lines += [f"depend = {value}" for value in DEPENDS]
         pkginfo_lines += [f"optdepend = {value}" for value in OPTDEPENDS]
         pkginfo_lines += ["makedepend = cargo", "makedepend = python"]
-        (staging / ".PKGINFO").write_text("\n".join(pkginfo_lines) + "\n")
+        pkginfo_path = staging / ".PKGINFO"
+        pkginfo_path.write_text("\n".join(pkginfo_lines) + "\n")
+        os.utime(pkginfo_path, ns=(epoch_ns, epoch_ns))
 
         # Build the mtree as the package will install it: root-owned, like the
         # outer tar, even though staging ran as an ordinary user.
