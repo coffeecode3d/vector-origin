@@ -214,7 +214,7 @@ impl Browser {
                     .into_any_element(),
             }
         };
-        island(&self.look)
+        let card = island(&self.look)
             .id(("tab", id as u64))
             .cursor_pointer()
             .map(|card| self.hovers(card))
@@ -263,7 +263,38 @@ impl Browser {
                     .child(inside)
                     .children(place),
             )
-            .into_any_element()
+            .child({
+                let browser = cx.entity().downgrade();
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |_, bounds: gpui::Bounds<gpui::Pixels>, window, cx| {
+                        window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                            if !phase.bubble() {
+                                return;
+                            }
+                            let _ = browser.update(cx, |view, cx| {
+                                view.scroll_card(id, bounds, event, window, cx)
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+            });
+        let mut element = card.into_any_element();
+        if let Some(swipe) = &self.swipe
+            && swipe.tab == id
+            && (swipe.x.abs() > 0.0 || swipe.dragging)
+        {
+            let faded = (1.0 - (swipe.x.abs() / swipe.width.max(1.0)) * 0.5).clamp(0.4, 1.0);
+            element = div()
+                .relative()
+                .left(px(swipe.x))
+                .opacity(faded)
+                .child(element)
+                .into_any_element();
+        }
+        element
     }
 
     /// The icon of a site among the suggestions, or the first letter of any

@@ -116,6 +116,18 @@ struct Frost {
     came: Tween,
 }
 
+/// A card in the tabs grid being dragged sideways to close it.
+pub(crate) struct CardSwipe {
+    pub tab: i64,
+    /// Horizontal offset in logical pixels.
+    pub x: f32,
+    pub width: f32,
+    pub(crate) dragging: bool,
+    last_at: Instant,
+    velocity: f32,
+    settle: Option<Spring>,
+}
+
 pub struct Browser {
     pub(crate) look: Rc<Look>,
     font: Font,
@@ -167,6 +179,8 @@ pub struct Browser {
     arrived: Tween,
     /// The cards make room, or take it.
     pub(crate) shuffle: Option<Shuffle>,
+    /// A tab card being swiped sideways in the tabs grid.
+    pub(crate) swipe: Option<CardSwipe>,
     /// How far the bar went for the page: 0 it is there, 1 it is gone.
     away: Spring,
     /// The page has the bar's room too, which is over the window's edge until
@@ -346,6 +360,7 @@ impl Browser {
             drop_slide: false,
             arrived: look.tween(0),
             shuffle: None,
+            swipe: None,
             away: look.spring(springs::SETTLE, 0.0),
             dialog: look.spring(springs::SETTLE, 0.0),
             grown: false,
@@ -1362,6 +1377,9 @@ impl Browser {
     /// or the tab beside it.
     fn drop_tab(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) -> Option<Tab> {
         let at = self.tabs.iter().position(|tab| tab.id == id)?;
+        if self.swipe.as_ref().is_some_and(|swipe| swipe.tab == id) {
+            self.swipe = None;
+        }
         let mut tab = self.tabs.remove(at);
         let dropped_preview = tab.preview.take();
         self.asks.retain(|ask| ask.tab != Some(id));
@@ -2140,7 +2158,7 @@ impl Browser {
         // it lay out and paint the whole page again, stalling the first
         // frames of every scroll. The bar away shifts it up instead; when
         // the bar is up its last BAR hangs below the screen.
-        let room = if self.fullscreen { 0.0 } else { BAR };
+        let room = if self.fullscreen || !self.grown { 0.0 } else { BAR };
         let bottom = f32::from(size.height) + room - self.keyboard.over_page();
         Rect {
             x: 0,
@@ -2250,6 +2268,107 @@ impl Browser {
         self.press("menu", cx, |this, window, cx| this.open_menu(window, cx))
             .child(icon(Icon::MoreVertical, px(ICON), foreground))
             .child(self.pictures(cx))
+    }
+
+    /// Lets a swiped card spring back into its place.
+    fn advance_swipe(&mut self, window: &mut Window) {
+        let Some(swipe) = &mut self.swipe else {
+            return;
+        };
+        if let Some(spring) = &mut swipe.settle {
+            spring.advance(Instant::now());
+            swipe.x = spring.value();
+            if spring.at_rest() {
+                swipe.x = 0.0;
+                self.swipe = None;
+            } else {
+                motion::drive(window, true);
+            }
+        }
+    }
+
+    /// A horizontal touch pan on a card in the tabs grid: dragging it past a
+    /// third of its width, or flicking it, lets the card go and closes its
+    /// tab. Vertical pans stay with the grid's scroll as usual.
+    pub(crate) fn scroll_card(
+        &mut self,
+        id: i64,
+        bounds: Bounds<gpui::Pixels>,
+        event: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.view != View::Tabs || self.hero.is_some() {
+            return false;
+        }
+        if event.source != gpui::ScrollSource::Touch {
+            return false;
+        }
+        let delta = match event.delta {
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.x),
+            gpui::ScrollDelta::Lines(p) => p.x * 18.0,
+        };
+        let now = Instant::now();
+        match event.touch_phase {
+            TouchPhase::Started => {
+                if delta.abs() < 0.01 || self.swipe.is_some() || !bounds.contains(&event.position) {
+                    return false;
+                }
+                self.swipe = Some(CardSwipe {
+                    tab: id,
+                    x: delta,
+                    width: bounds.size.width.into(),
+                    dragging: true,
+                    last_at: now,
+                    velocity: 0.0,
+                    settle: None,
+                });
+                cx.notify();
+                true
+            }
+            TouchPhase::Moved => {
+                let Some(swipe) = &mut self.swipe else {
+                    return false;
+                };
+                if swipe.tab != id || swipe.settle.is_some() {
+                    return false;
+                }
+                let dt = now.duration_since(swipe.last_at).as_secs_f32().max(0.001);
+                let v = delta / dt;
+                swipe.velocity = swipe.velocity * 0.6 + v * 0.4;
+                swipe.last_at = now;
+                swipe.x += delta;
+                swipe.dragging = true;
+                cx.notify();
+                true
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let Some(mut swipe) = self.swipe.take() else {
+                    return false;
+                };
+                if swipe.tab != id || !swipe.dragging {
+                    self.swipe = Some(swipe);
+                    return false;
+                }
+                swipe.x += delta;
+                let fast = swipe.velocity.abs() > 800.0
+                    && swipe.velocity.signum() == swipe.x.signum()
+                    && swipe.x.abs() > 24.0;
+                let far = swipe.x.abs() > swipe.width * 0.30;
+                if event.touch_phase == TouchPhase::Ended && (far || fast) {
+                    self.close_tab(id, window, cx);
+                } else {
+                    let mut spring = self.look.spring(springs::SETTLE, swipe.x);
+                    spring.set_target(0.0, Instant::now());
+                    swipe.x = spring.value();
+                    swipe.dragging = false;
+                    swipe.settle = Some(spring);
+                    self.swipe = Some(swipe);
+                    cx.notify();
+                }
+                true
+            }
+        }
     }
 
     /// Moves the zoom on, and lets the page and its picture change places at
@@ -2680,6 +2799,7 @@ impl Render for Browser {
         self.advance_tray(window);
         self.advance_sheet(window, cx);
         self.advance_bar(window);
+        self.advance_swipe(window);
         self.advance_slide(window, cx);
         let asks = self.view == View::Settings && self.clearing == Clearing::Asked;
         let now = Instant::now();

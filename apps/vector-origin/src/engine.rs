@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use denial_look_gpui::Icon;
@@ -563,6 +563,23 @@ const MOBILE_UA: &str = "Mozilla/5.0 (Linux; Android 16; Pixel 7 Pro) AppleWebKi
 const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 const SCROLL_JS: &str = r#"
 (() => {
+  const css = `
+    ::-webkit-scrollbar { width: 4px !important; height: 4px !important; background: transparent !important; }
+    ::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.45) !important; border-radius: 4px !important; }
+    ::-webkit-scrollbar-track { background: transparent !important; }
+    ::-webkit-scrollbar-corner { background: transparent !important; }
+    html { scrollbar-width: thin; scrollbar-color: rgba(128, 128, 128, 0.45) transparent; }
+  `;
+  const addStyle = () => {
+    if (!document.documentElement || document.getElementById('__denial_css')) return;
+    const style = document.createElement('style');
+    style.id = '__denial_css';
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+  };
+  if (document.documentElement) addStyle();
+  document.addEventListener('DOMContentLoaded', addStyle, { once: true });
+
   let last = window.scrollY || 0;
   let away = false;
   window.addEventListener('scroll', () => {
@@ -603,6 +620,47 @@ struct HistoryRetry {
     session: String,
     tab: i64,
     url: String,
+}
+
+#[derive(Clone)]
+struct SavedPage {
+    url: String,
+    title: String,
+    at: u64,
+}
+
+#[derive(Clone)]
+struct SavedPassword {
+    site: String,
+    username: String,
+    password: String,
+}
+
+#[derive(Clone)]
+struct DownloadRecord {
+    guid: String,
+    name: String,
+    url: String,
+    path: String,
+    received: u64,
+    total: u64,
+    state: String,
+}
+
+#[derive(Clone)]
+enum ListAction {
+    None,
+    Bookmark { index: usize },
+    History { index: usize },
+    Password { index: usize },
+    Download { index: usize },
+}
+
+enum PendingAnswer {
+    JsDialog { session: String },
+    BookmarkMenu { index: usize, url: String, title: String },
+    BookmarkRename { index: usize },
+    SavePassword { site: String, username: String, password: String },
 }
 
 enum Pending {
@@ -655,14 +713,105 @@ struct Backend {
     closing: HashSet<String>,
     next_negative: i64,
     next_ask: i64,
-    asks: HashMap<i64, (String, String)>,
+    asks: HashMap<i64, PendingAnswer>,
     settings: SettingsState,
     chrome_probed: bool,
     chrome_sent: bool,
     active_tab: Option<i64>,
     shown_due: Vec<(Instant, i64)>,
-    starred: HashSet<i64>,
     initial_done: bool,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    bookmarks: Vec<SavedPage>,
+    history: Vec<SavedPage>,
+    passwords: Vec<SavedPassword>,
+    downloads: Vec<DownloadRecord>,
+    listed: Option<List>,
+    list_text: String,
+    list_items: Vec<ListAction>,
+}
+
+
+fn save_json(path: &Path, value: &Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_vec(value).unwrap_or_default());
+}
+
+fn save_json_private(path: &Path, value: &Value) {
+    save_json(path, value);
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+fn load_bookmarks(path: &Path) -> Vec<SavedPage> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(SavedPage {
+                url: row["url"].as_str()?.to_owned(),
+                title: row["title"].as_str().unwrap_or_default().to_owned(),
+                at: 0,
+            })
+        })
+        .collect()
+}
+
+fn load_history(path: &Path) -> Vec<SavedPage> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(SavedPage {
+                url: row["url"].as_str()?.to_owned(),
+                title: row["title"].as_str().unwrap_or_default().to_owned(),
+                at: row["at"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn load_passwords(path: &Path) -> Vec<SavedPassword> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(SavedPassword {
+                site: row["site"].as_str()?.to_owned(),
+                username: row["username"].as_str().unwrap_or_default().to_owned(),
+                password: row["password"].as_str().unwrap_or_default().to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn short_address(url: &str) -> String {
+    let mut text = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    text = text.strip_prefix("www.").unwrap_or(text);
+    text.trim_end_matches('/').to_owned()
 }
 
 impl Backend {
@@ -682,6 +831,19 @@ impl Backend {
                 return Err(error);
             }
         };
+        let data_dir = profile
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let bookmarks = load_bookmarks(&data_dir.join("bookmarks.json"));
+        let history = load_history(&data_dir.join("history.json"));
+        let passwords = load_passwords(&data_dir.join("passwords.json"));
+        let downloads_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.clone())
+            .join("Downloads");
+        let _ = std::fs::create_dir_all(&downloads_dir);
         let mut backend = Self {
             cdp,
             child,
@@ -709,9 +871,26 @@ impl Backend {
             chrome_sent: false,
             active_tab: None,
             shown_due: Vec::new(),
-            starred: HashSet::new(),
             initial_done: false,
+            data_dir,
+            downloads_dir,
+            bookmarks,
+            history,
+            passwords,
+            downloads: Vec::new(),
+            listed: None,
+            list_text: String::new(),
+            list_items: Vec::new(),
         };
+        let _ = backend.cdp.send(
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "allow",
+                "downloadPath": backend.downloads_dir.to_string_lossy(),
+                "eventsEnabled": true,
+            }),
+            None,
+        );
         if let Ok(id) = backend.cdp.send("Target.getTargets", json!({}), None) {
             backend.pending.insert(id, Pending::InitialTargets);
         }
@@ -808,8 +987,355 @@ impl Backend {
         let _ = self.events.send_blocking(Event::Stopped);
     }
 
-    fn send_event(&self, event: Event) {
+    fn send_event(&mut self, event: Event) {
+        let mut extra = Vec::new();
+        match &event {
+            Event::Location { tab, url, .. } => {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let title = self
+                        .tabs
+                        .get(tab)
+                        .and_then(|target| self.targets.get(target))
+                        .map(|target| target.title.clone())
+                        .unwrap_or_default();
+                    if !self.tab_private.get(tab).copied().unwrap_or(false) {
+                        self.record_visit(url, &title);
+                    }
+                    let on = self.bookmark_index(url).is_some();
+                    extra.push(Event::Starred { tab: *tab, on });
+                }
+            }
+            Event::Title { tab, title } => {
+                if let Some(url) = self
+                    .tabs
+                    .get(tab)
+                    .and_then(|target| self.targets.get(target))
+                    .map(|target| target.url.clone())
+                {
+                    self.update_history_title(&url, title);
+                }
+            }
+            _ => {}
+        }
         let _ = self.events.send_blocking(event);
+        for event in extra {
+            let _ = self.events.send_blocking(event);
+        }
+    }
+
+    fn bookmark_index(&self, url: &str) -> Option<usize> {
+        self.bookmarks.iter().position(|page| page.url == url)
+    }
+
+    fn record_visit(&mut self, url: &str, title: &str) {
+        if self.tab_history_private(url) {
+            return;
+        }
+        let entry = SavedPage {
+            url: url.to_owned(),
+            title: title.to_owned(),
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|t| t.as_secs())
+                .unwrap_or(0),
+        };
+        self.history.retain(|page| page.url != url);
+        self.history.insert(0, entry);
+        self.history.truncate(500);
+        self.save_history();
+    }
+
+    fn tab_history_private(&self, _url: &str) -> bool {
+        // A private tab is checked by its target in session_event; this hook
+        // stays false for now and private visits are filtered there.
+        false
+    }
+
+    fn update_history_title(&mut self, url: &str, title: &str) {
+        if title.is_empty() {
+            return;
+        }
+        if let Some(page) = self.history.iter_mut().find(|page| page.url == url) {
+            if page.title != title {
+                page.title = title.to_owned();
+                self.save_history();
+            }
+        }
+        if let Some(page) = self.bookmarks.iter_mut().find(|page| page.url == url) {
+            if page.title.is_empty() {
+                page.title = title.to_owned();
+                self.save_bookmarks();
+            }
+        }
+    }
+
+    fn save_bookmarks(&self) {
+        let rows: Vec<Value> = self
+            .bookmarks
+            .iter()
+            .map(|page| json!({ "url": page.url, "title": page.title }))
+            .collect();
+        save_json(&self.data_dir.join("bookmarks.json"), &Value::Array(rows));
+    }
+
+    fn save_history(&self) {
+        let rows: Vec<Value> = self
+            .history
+            .iter()
+            .map(|page| json!({ "url": page.url, "title": page.title, "at": page.at }))
+            .collect();
+        save_json(&self.data_dir.join("history.json"), &Value::Array(rows));
+    }
+
+    fn save_passwords(&self) {
+        let rows: Vec<Value> = self
+            .passwords
+            .iter()
+            .map(|entry| {
+                json!({
+                    "site": entry.site,
+                    "username": entry.username,
+                    "password": entry.password,
+                })
+            })
+            .collect();
+        save_json_private(&self.data_dir.join("passwords.json"), &Value::Array(rows));
+    }
+
+    fn refresh_list(&mut self) {
+        if let Some(list) = self.listed {
+            let text = self.list_text.clone();
+            self.send_list(list, &text);
+        }
+    }
+
+    fn new_document_script(&self) -> String {
+        let creds: Vec<Value> = self
+            .passwords
+            .iter()
+            .map(|entry| {
+                json!({
+                    "site": entry.site,
+                    "username": entry.username,
+                    "password": entry.password,
+                })
+            })
+            .collect();
+        let creds = serde_json::to_string(&creds).unwrap_or_else(|_| "[]".into());
+        let autofill = format!(
+            r#"
+(() => {{
+  const creds = {creds};
+  const fill = () => {{
+    const pw = document.querySelector('input[type=password]');
+    if (!pw) return;
+    const host = location.hostname;
+    const entry = creds.find(c => host === c.site || host.endsWith('.' + c.site));
+    if (!entry) return;
+    const form = pw.form || document;
+    const user = form.querySelector('input[type=text], input[type=email], input[type=tel], input:not([type])');
+    if (user && !user.value) {{
+      user.value = entry.username;
+      user.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    }}
+    if (!pw.value) {{
+      pw.value = entry.password;
+      pw.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    }}
+  }};
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fill, {{ once: true }});
+  else fill();
+  setTimeout(fill, 700);
+  document.addEventListener('submit', () => {{
+    const pw = document.querySelector('input[type=password]');
+    if (!pw || !pw.value) return;
+    const form = pw.form || pw.closest('form') || document;
+    const user = form.querySelector('input[type=text], input[type=email], input[type=tel], input:not([type])');
+    if (window.__denial) window.__denial(JSON.stringify({{
+      event: 'login',
+      site: location.hostname,
+      username: user ? user.value : '',
+      password: pw.value
+    }}));
+  }}, true);
+}})();
+"#
+        );
+        format!("{SCROLL_JS}
+{autofill}")
+    }
+
+    fn send_list(&mut self, list: List, text: &str) {
+        let query = text.trim().to_lowercase();
+        let matches = |a: &str, b: &str| {
+            query.is_empty()
+                || a.to_lowercase().contains(&query)
+                || b.to_lowercase().contains(&query)
+        };
+        let mut rows = Vec::new();
+        let mut actions = Vec::new();
+        match list {
+            List::Bookmarks => {
+                for (index, page) in self.bookmarks.iter().enumerate() {
+                    let title = if page.title.trim().is_empty() {
+                        short_address(&page.url)
+                    } else {
+                        page.title.clone()
+                    };
+                    let detail = short_address(&page.url);
+                    if !matches(&title, &detail) {
+                        continue;
+                    }
+                    rows.push(Entry {
+                        id: rows.len() as i64,
+                        title: title.into(),
+                        detail: detail.into(),
+                        icon: Some(Icon::Star),
+                        end: Some(Icon::More),
+                        progress: None,
+                        heading: false,
+                    });
+                    actions.push(ListAction::Bookmark { index });
+                }
+            }
+            List::History => {
+                let mut body = Vec::new();
+                for (index, page) in self.history.iter().enumerate() {
+                    let title = if page.title.trim().is_empty() {
+                        short_address(&page.url)
+                    } else {
+                        page.title.clone()
+                    };
+                    let detail = short_address(&page.url);
+                    if !matches(&title, &detail) {
+                        continue;
+                    }
+                    body.push((
+                        Entry {
+                            id: 0,
+                            title: title.into(),
+                            detail: detail.into(),
+                            icon: Some(Icon::Recent),
+                            end: Some(Icon::Close),
+                            progress: None,
+                            heading: false,
+                        },
+                        ListAction::History { index },
+                    ));
+                }
+                if !body.is_empty() {
+                    rows.push(Entry {
+                        id: 0,
+                        title: SharedString::from("Recent"),
+                        detail: SharedString::default(),
+                        icon: None,
+                        end: None,
+                        progress: None,
+                        heading: true,
+                    });
+                    actions.push(ListAction::None);
+                    for (entry, action) in body {
+                        rows.push(Entry {
+                            id: rows.len() as i64,
+                            ..entry
+                        });
+                        actions.push(action);
+                    }
+                }
+            }
+            List::Downloads => {
+                for (index, download) in self.downloads.iter().enumerate() {
+                    let state = match download.state.as_str() {
+                        "completed" => "Downloaded",
+                        "canceled" => "Canceled",
+                        _ => "Downloading",
+                    };
+                    let detail = format!("{state} · {}", short_address(&download.url));
+                    if !matches(&download.name, &detail) {
+                        continue;
+                    }
+                    let progress = if download.total > 0 && download.state == "inProgress" {
+                        Some((download.received as f32 / download.total as f32).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    rows.push(Entry {
+                        id: rows.len() as i64,
+                        title: download.name.clone().into(),
+                        detail: detail.into(),
+                        icon: Some(Icon::File),
+                        end: Some(Icon::Close),
+                        progress,
+                        heading: false,
+                    });
+                    actions.push(ListAction::Download { index });
+                }
+            }
+            List::Passwords => {
+                for (index, entry) in self.passwords.iter().enumerate() {
+                    if !matches(&entry.site, &entry.username) {
+                        continue;
+                    }
+                    rows.push(Entry {
+                        id: rows.len() as i64,
+                        title: entry.site.clone().into(),
+                        detail: entry.username.clone().into(),
+                        icon: Some(Icon::Key),
+                        end: Some(Icon::Close),
+                        progress: None,
+                        heading: false,
+                    });
+                    actions.push(ListAction::Password { index });
+                }
+            }
+            List::Extensions => {
+                // Chromium user extensions, if any are unpacked in the profile.
+                let root = self.data_dir.join("brave-profile/Default/Extensions");
+                let mut found = Vec::new();
+                if let Ok(dirs) = std::fs::read_dir(&root) {
+                    for dir in dirs.flatten() {
+                        if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        if let Ok(versions) = std::fs::read_dir(dir.path()) {
+                            for version in versions.flatten() {
+                                let manifest = version.path().join("manifest.json");
+                                let Ok(bytes) = std::fs::read(&manifest) else {
+                                    continue;
+                                };
+                                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                                    continue;
+                                };
+                                let name = value["name"].as_str().unwrap_or("Extension").to_owned();
+                                let version = value["version"].as_str().unwrap_or("").to_owned();
+                                found.push((name, version));
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (index, (name, version)) in found.into_iter().enumerate() {
+                    if !matches(&name, &version) {
+                        continue;
+                    }
+                    rows.push(Entry {
+                        id: rows.len() as i64,
+                        title: name.into(),
+                        detail: version.into(),
+                        icon: Some(Icon::Extension),
+                        end: None,
+                        progress: None,
+                        heading: false,
+                    });
+                    actions.push(ListAction::None);
+                    let _ = index;
+                }
+            }
+        }
+        self.listed = Some(list);
+        self.list_text = text.to_owned();
+        self.list_items = actions;
+        self.send_event(Event::List(list, rows));
     }
 
     fn attach_target(&mut self, target_id: &str, tab: Option<i64>) {
@@ -946,9 +1472,10 @@ impl Backend {
         self.send_cmd("Runtime.enable", json!({}), Some(session));
         self.send_cmd("Network.enable", json!({}), Some(session));
         self.send_cmd("Runtime.addBinding", json!({ "name": "__denial" }), Some(session));
+        let script = self.new_document_script();
         self.send_cmd(
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": SCROLL_JS }),
+            json!({ "source": script }),
             Some(session),
         );
         self.send_user_agent(session, false);
@@ -1152,12 +1679,38 @@ impl Backend {
                 let Some(tab) = request["tab"].as_i64() else {
                     return;
                 };
-                let on = if self.starred.remove(&tab) {
+                let Some((url, title)) = self.tabs.get(&tab).and_then(|target_id| {
+                    self.targets
+                        .get(target_id)
+                        .map(|target| (target.url.clone(), target.title.clone()))
+                }) else {
+                    return;
+                };
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return;
+                }
+                let on = if let Some(index) = self.bookmark_index(&url) {
+                    self.bookmarks.remove(index);
                     false
                 } else {
-                    self.starred.insert(tab);
+                    self.bookmarks.insert(
+                        0,
+                        SavedPage {
+                            url: url.clone(),
+                            title: if title.is_empty() {
+                                short_address(&url)
+                            } else {
+                                title
+                            },
+                            at: 0,
+                        },
+                    );
                     true
                 };
+                self.save_bookmarks();
+                if self.listed == Some(List::Bookmarks) {
+                    self.refresh_list();
+                }
                 self.send_event(Event::Starred { tab, on });
             }
             "settings" => self.send_settings(),
@@ -1182,28 +1735,229 @@ impl Backend {
                 let list_name = request["list"].as_str();
                 let list = list_name.and_then(|name| List::from(&json!(name)));
                 if let Some(list) = list {
-                    self.send_event(Event::List(list, Vec::new()));
+                    let text = request["text"].as_str().unwrap_or_default().to_owned();
+                    self.send_list(list, &text);
+                }
+            }
+            "row" => {
+                let Some(id) = request["id"].as_i64() else {
+                    return;
+                };
+                let action = request["action"].as_str().unwrap_or("open").to_owned();
+                let Some(item) = self.list_items.get(id as usize).cloned() else {
+                    return;
+                };
+                match item {
+                    ListAction::None => {}
+                    ListAction::Bookmark { index } => {
+                        let Some(page) = self.bookmarks.get(index).cloned() else {
+                            return;
+                        };
+                        if action == "open" {
+                            self.send_event(Event::Open {
+                                url: page.url,
+                                how: How::Here,
+                            });
+                        } else {
+                            let title = if page.title.trim().is_empty() {
+                                short_address(&page.url)
+                            } else {
+                                page.title.clone()
+                            };
+                            let ask_id = self.next_ask;
+                            self.next_ask += 1;
+                            let ask = Ask {
+                                id: ask_id,
+                                tab: None,
+                                title: title.clone().into(),
+                                text: short_address(&page.url).into(),
+                                options: vec![
+                                    Choice { label: "Open in new tab".into(), value: 0, icon: Some(Icon::Plus), heading: false, disabled: false },
+                                    Choice { label: "Open in private tab".into(), value: 1, icon: Some(Icon::Private), heading: false, disabled: false },
+                                    Choice { label: "Copy link".into(), value: 2, icon: Some(Icon::Copy), heading: false, disabled: false },
+                                    Choice { label: "Rename".into(), value: 3, icon: Some(Icon::New), heading: false, disabled: false },
+                                    Choice { label: "Delete".into(), value: 4, icon: Some(Icon::Delete), heading: false, disabled: false },
+                                ],
+                                chosen: None,
+                                fields: Vec::new(),
+                                pick: None,
+                                in_field: false,
+                                check: None,
+                                buttons: Vec::new(),
+                            };
+                            self.asks.insert(
+                                ask_id,
+                                PendingAnswer::BookmarkMenu {
+                                    index,
+                                    url: page.url.clone(),
+                                    title,
+                                },
+                            );
+                            self.send_event(Event::Ask(Box::new(ask)));
+                        }
+                    }
+                    ListAction::History { index } => {
+                        let Some(page) = self.history.get(index).cloned() else {
+                            return;
+                        };
+                        if action == "open" {
+                            self.send_event(Event::Open {
+                                url: page.url,
+                                how: How::Here,
+                            });
+                        } else {
+                            self.history.remove(index);
+                            self.save_history();
+                            self.refresh_list();
+                        }
+                    }
+                    ListAction::Password { index } => {
+                        let Some(entry) = self.passwords.get(index).cloned() else {
+                            return;
+                        };
+                        if action == "open" {
+                            self.send_event(Event::Copy(entry.password));
+                        } else {
+                            self.passwords.remove(index);
+                            self.save_passwords();
+                            self.refresh_list();
+                        }
+                    }
+                    ListAction::Download { index } => {
+                        let Some(download) = self.downloads.get(index).cloned() else {
+                            return;
+                        };
+                        if action == "open" {
+                            if download.state == "completed" && !download.path.is_empty() {
+                                self.send_event(Event::Launch(download.path));
+                            }
+                        } else {
+                            if download.state == "inProgress" {
+                                self.send_cmd(
+                                    "Browser.cancelDownload",
+                                    json!({ "guid": download.guid }),
+                                    None,
+                                );
+                            }
+                            self.downloads.retain(|one| one.guid != download.guid);
+                            self.refresh_list();
+                        }
+                    }
                 }
             }
             "answer" => {
                 let Some(id) = request["id"].as_i64() else {
                     return;
                 };
-                let Some((session, _kind)) = self.asks.remove(&id) else {
+                let Some(pending) = self.asks.remove(&id) else {
                     return;
                 };
                 let accept = request["button"].as_i64() == Some(0);
-                let prompt = request["fields"]
+                let first_field = request["fields"]
                     .as_array()
                     .and_then(|fields| fields.first())
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                self.send_cmd(
-                    "Page.handleJavaScriptDialog",
-                    json!({ "accept": accept, "promptText": prompt }),
-                    Some(&session),
-                );
+                match pending {
+                    PendingAnswer::JsDialog { session } => {
+                        self.send_cmd(
+                            "Page.handleJavaScriptDialog",
+                            json!({ "accept": accept, "promptText": first_field }),
+                            Some(&session),
+                        );
+                    }
+                    PendingAnswer::BookmarkMenu { index, url, title } => {
+                        if let Some(option) = request["option"].as_i64() {
+                            match option {
+                                0 => self.send_event(Event::Open { url, how: How::NewTab }),
+                                1 => self.send_event(Event::Open { url, how: How::Private }),
+                                2 => self.send_event(Event::Copy(url)),
+                                3 => {
+                                    let ask_id = self.next_ask;
+                                    self.next_ask += 1;
+                                    let ask = Ask {
+                                        id: ask_id,
+                                        tab: None,
+                                        title: "Rename".into(),
+                                        text: String::new().into(),
+                                        options: Vec::new(),
+                                        chosen: None,
+                                        fields: vec![Field {
+                                            label: "Name".into(),
+                                            value: title,
+                                            secret: false,
+                                        }],
+                                        pick: None,
+                                        in_field: true,
+                                        check: None,
+                                        buttons: vec![None, None],
+                                    };
+                                    self.asks
+                                        .insert(ask_id, PendingAnswer::BookmarkRename { index });
+                                    self.send_event(Event::Ask(Box::new(ask)));
+                                }
+                                4 => {
+                                    if index < self.bookmarks.len() {
+                                        self.bookmarks.remove(index);
+                                        self.save_bookmarks();
+                                        if self.listed == Some(List::Bookmarks) {
+                                            self.refresh_list();
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    PendingAnswer::BookmarkRename { index } => {
+                        if accept && !first_field.trim().is_empty() {
+                            if let Some(page) = self.bookmarks.get_mut(index) {
+                                page.title = first_field.trim().to_owned();
+                                self.save_bookmarks();
+                                if self.listed == Some(List::Bookmarks) {
+                                    self.refresh_list();
+                                }
+                            }
+                        }
+                    }
+                    PendingAnswer::SavePassword {
+                        site,
+                        username,
+                        password,
+                    } => {
+                        if accept {
+                            self.passwords.retain(|entry| {
+                                !(entry.site == site && entry.username == username)
+                            });
+                            self.passwords.insert(
+                                0,
+                                SavedPassword {
+                                    site,
+                                    username,
+                                    password,
+                                },
+                            );
+                            self.save_passwords();
+                            if self.listed == Some(List::Passwords) {
+                                self.refresh_list();
+                            }
+                            let sessions: Vec<String> = self
+                                .targets
+                                .values()
+                                .filter_map(|target| target.session.clone())
+                                .collect();
+                            let script = self.new_document_script();
+                            for session in sessions {
+                                self.send_cmd(
+                                    "Page.addScriptToEvaluateOnNewDocument",
+                                    json!({ "source": script }),
+                                    Some(&session),
+                                );
+                            }
+                        }
+                    }
+                }
                 self.send_event(Event::Unask(id));
             }
             "clear" => {
@@ -1216,6 +1970,10 @@ impl Backend {
                     self.send_cmd("Network.clearBrowserCookies", json!({}), Some(&session));
                     self.send_cmd("Network.clearBrowserCache", json!({}), Some(&session));
                 }
+                self.history.clear();
+                self.save_history();
+                self.downloads.clear();
+                self.refresh_list();
                 self.send_event(Event::Cleared);
             }
             "leaveFullscreen" => {
@@ -1232,12 +1990,12 @@ impl Backend {
                     );
                 }
             }
-            "hold" | "share" | "zoom" | "row" | "noticed" | "alert" => {}
+            "hold" | "share" | "zoom" | "noticed" | "alert" => {}
             _ => {}
         }
     }
 
-    fn send_settings(&self) {
+    fn send_settings(&mut self) {
         self.send_event(Event::Settings(Settings {
             engines: self
                 .settings
@@ -1332,6 +2090,48 @@ impl Backend {
                     } else {
                         self.closing.remove(&target_id);
                     }
+                }
+            }
+            "Browser.downloadWillBegin" => {
+                let guid = params["guid"].as_str().unwrap_or_default().to_owned();
+                if guid.is_empty() {
+                    return;
+                }
+                let name = params["suggestedFilename"].as_str().unwrap_or("download").to_owned();
+                let url = params["url"].as_str().unwrap_or_default().to_owned();
+                let path = self.downloads_dir.join(&name);
+                self.downloads.retain(|download| download.guid != guid);
+                self.downloads.insert(
+                    0,
+                    DownloadRecord {
+                        guid,
+                        name,
+                        url,
+                        path: path.to_string_lossy().into_owned(),
+                        received: 0,
+                        total: 0,
+                        state: "inProgress".into(),
+                    },
+                );
+                if self.listed == Some(List::Downloads) {
+                    self.refresh_list();
+                }
+            }
+            "Browser.downloadProgress" => {
+                let guid = params["guid"].as_str().unwrap_or_default().to_owned();
+                let state = params["state"].as_str().unwrap_or("inProgress").to_owned();
+                let received = params["receivedBytes"].as_u64().unwrap_or(0);
+                let total = params["totalBytes"].as_u64().unwrap_or(0);
+                if let Some(download) = self.downloads.iter_mut().find(|download| download.guid == guid) {
+                    download.received = received;
+                    download.total = total;
+                    download.state = state;
+                    if let Some(path) = params["filePath"].as_str() {
+                        download.path = path.to_owned();
+                    }
+                }
+                if self.listed == Some(List::Downloads) {
+                    self.refresh_list();
                 }
             }
             "Target.targetCrashed" => {
@@ -1645,6 +2445,11 @@ impl Backend {
                     }
                 }
             }
+            "Page.frameResized" => {
+                if let Some(tab) = tab {
+                    self.send_event(Event::Grown(tab));
+                }
+            }
             "Page.javascriptDialogOpening" => {
                 let kind = params["type"].as_str().unwrap_or("alert").to_owned();
                 let message = params["message"].as_str().unwrap_or_default().to_owned();
@@ -1681,7 +2486,12 @@ impl Backend {
                     check: None,
                     buttons,
                 };
-                self.asks.insert(id, (session.to_owned(), kind));
+                self.asks.insert(
+                    id,
+                    PendingAnswer::JsDialog {
+                        session: session.to_owned(),
+                    },
+                );
                 if let Some(target) = self.targets.get_mut(target_id) {
                     target.dialog = Some(id);
                 }
@@ -1696,13 +2506,61 @@ impl Backend {
             "Runtime.bindingCalled" => {
                 if params["name"].as_str() == Some("__denial") {
                     if let Ok(payload) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or_default()) {
-                        if payload["event"].as_str() == Some("scroll") {
-                            if let Some(tab) = tab {
-                                self.send_event(Event::Scrolled {
-                                    tab,
-                                    away: payload["away"].as_bool().unwrap_or(false),
-                                });
+                        match payload["event"].as_str() {
+                            Some("scroll") => {
+                                if let Some(tab) = tab {
+                                    self.send_event(Event::Scrolled {
+                                        tab,
+                                        away: payload["away"].as_bool().unwrap_or(false),
+                                    });
+                                }
                             }
+                            Some("login") => {
+                                let site = payload["site"].as_str().unwrap_or_default().trim().to_owned();
+                                let username = payload["username"].as_str().unwrap_or_default().to_owned();
+                                let password = payload["password"].as_str().unwrap_or_default().to_owned();
+                                if site.is_empty() || password.is_empty() {
+                                    return;
+                                }
+                                let already = self.passwords.iter().any(|entry| {
+                                    entry.site == site
+                                        && entry.username == username
+                                        && entry.password == password
+                                });
+                                if already {
+                                    return;
+                                }
+                                let ask_id = self.next_ask;
+                                self.next_ask += 1;
+                                let text = if username.is_empty() {
+                                    "Save password for this site?".to_owned()
+                                } else {
+                                    format!("Save password for {username}?")
+                                };
+                                let ask = Ask {
+                                    id: ask_id,
+                                    tab,
+                                    title: site.clone().into(),
+                                    text: text.into(),
+                                    options: Vec::new(),
+                                    chosen: None,
+                                    fields: Vec::new(),
+                                    pick: None,
+                                    in_field: false,
+                                    check: None,
+                                    buttons: vec![Some("Save".into()), Some("Not now".into())],
+                                };
+                                self.asks.insert(
+                                    ask_id,
+                                    PendingAnswer::SavePassword {
+                                        site,
+                                        username,
+                                        password,
+                                    },
+                                );
+                                self.send_event(Event::Ask(Box::new(ask)));
+                            }
+                            _ => {}
                         }
                     }
                 }

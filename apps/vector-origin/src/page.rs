@@ -102,6 +102,8 @@ enum Command {
     Show(bool),
     /// Keys and text are for our window, not for Firefox.
     KeepKeys(bool),
+    /// Whether the page takes no touches because our own sheet is over it.
+    BlockInput(bool),
     /// How much of the top of the browser's window is its own UI, in surface
     /// units; it is cropped out so only the page shows.
     Chrome(f32),
@@ -236,6 +238,10 @@ impl Page {
         if let Err(error) = stacking.host.send_request(request, None, None) {
             eprintln!("vector-origin: moving the page: {error}");
         }
+        // The page must not take touches meant for what is over it. Its
+        // surface takes none while covered and all again once it is back on
+        // top.
+        self.send(Command::BlockInput(covered));
     }
 
     /// Moves the page by `y` from where `place` puts it. As with `cover`, the
@@ -443,6 +449,7 @@ struct Display {
     globals: HashMap<u32, GlobalId>,
     to_host: HashMap<server::ObjectId, client::ObjectId>,
     to_firefox: HashMap<client::ObjectId, server::ObjectId>,
+    compositor: client::ObjectId,
     subcompositor: client::ObjectId,
     holder: client::ObjectId,
     pixel: client::ObjectId,
@@ -847,6 +854,31 @@ impl Display {
         );
         self.request(&self.holder, 6, []);
         self.move_focus(typed_in, handle);
+    }
+
+    /// Gives the browser's surfaces an empty input region while our own sheet
+    /// or menu is over the page, and their whole surface again afterwards.
+    fn block_input(&mut self, blocked: bool) {
+        for toplevel in &self.toplevels {
+            let Some(host) = self.to_host.get(&toplevel.surface).cloned() else {
+                continue;
+            };
+            if blocked {
+                if self.compositor.is_null() {
+                    continue;
+                }
+                let region = self.request(
+                    &self.compositor,
+                    1, // wl_compositor.create_region
+                    [Argument::NewId(client::ObjectId::null())],
+                );
+                self.request(&host, 5, [Argument::Object(region.clone())]); // set_input_region
+                self.request(&region, 0, []); // destroy
+            } else {
+                self.request(&host, 5, [Argument::Object(client::ObjectId::null())]);
+            }
+            self.request(&host, 6, []); // commit
+        }
     }
 
     fn keep_keys(&mut self, kept: bool, handle: &Handle) {
@@ -1262,6 +1294,7 @@ fn make_holder(
     let region = display.request(&compositor, 1, [null()]);
     display.request(&holder, 5, [Argument::Object(region.clone())]);
     display.request(&region, 0, []);
+    display.compositor = compositor;
     display.subcompositor = subcompositor;
     display.holder = holder;
     display.pixel = pixel;
@@ -1333,6 +1366,7 @@ fn run(
         globals: HashMap::new(),
         to_host: HashMap::new(),
         to_firefox: HashMap::new(),
+        compositor: null(),
         subcompositor: null(),
         holder: null(),
         pixel: null(),
@@ -1442,6 +1476,7 @@ fn run(
                     }
                     Command::Show(shown) => display.show(shown, &handle),
                     Command::KeepKeys(kept) => display.keep_keys(kept, &handle),
+                    Command::BlockInput(blocked) => display.block_input(blocked),
                     Command::Quit => {
                         display.show(false, &handle);
                         let _ = host.flush();
