@@ -1,0 +1,90 @@
+name: Publish the Vector Origin pacman repository
+run-name: Publish Vector Origin
+
+# Builds the package on GitHub's native x86_64 and arm64 runners and replaces
+# the current package and databases in the two GitHub Releases that serve as
+# the pacman repository (tags repo-x86_64 and repo-aarch64).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'libraries/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tools/**'
+      - '.github/workflows/publish.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vector-origin-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            asset_arch: arm64
+            sha_key: sha256_aarch64
+          - arch: x86_64
+            runner: ubuntu-24.04
+            asset_arch: amd64
+            sha_key: sha256_x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet \
+            build-essential pkg-config python3 curl ca-certificates \
+            zstd libarchive-tools libfontconfig-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev
+
+      - name: Fetch the GPUI fork Vector Origin builds against
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch vector-origin \
+            https://github.com/coffeecode3d/gpui.git "$HOME/gpui"
+          # apps/vector-origin/Cargo.toml resolves GPUI five directories up.
+          test "$(realpath "$GITHUB_WORKSPACE/apps/vector-origin/../../../../../gpui")" = "$HOME/gpui"
+
+      - name: Build Vector Origin
+        run: cargo build --release --locked -p vector-origin
+
+      - name: Download and verify Brave Origin
+        env:
+          ASSET_ARCH: ${{ matrix.asset_arch }}
+          SHA_KEY: ${{ matrix.sha_key }}
+        run: |
+          set -euo pipefail
+          . apps/vector-origin/brave-origin/RELEASE
+          expected="${!SHA_KEY}"
+          url="https://github.com/brave/brave-browser/releases/download/v$version/brave-origin-$version-linux-$ASSET_ARCH.zip"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/brave-origin.zip "$url"
+          echo "$expected  /tmp/brave-origin.zip" | sha256sum --check --quiet
+
+      - name: Pack the package and repository database
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: tools/build-package "$ARCH" target/release/vector-origin /tmp/brave-origin.zip /tmp/repo
+
+      - name: Publish to the pacman repository release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: tools/publish-repo.sh "$ARCH" /tmp/repo

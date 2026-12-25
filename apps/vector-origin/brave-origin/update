@@ -7,13 +7,17 @@ cd "$(dirname "$0")"
 . ./RELEASE
 
 api=https://api.github.com/repos/brave/brave-browser/releases
+auth=()
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+fi
 if [ "$#" -gt 0 ]; then
   newest=$1
   release=$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' \
-    -A 'vector-origin-engine-update' "$api/tags/v$newest")
+    "${auth[@]}" -A 'vector-origin-engine-update' "$api/tags/v$newest")
 else
   release=$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' \
-    -A 'vector-origin-engine-update' "$api/latest")
+    "${auth[@]}" -A 'vector-origin-engine-update' "$api/latest")
   newest=$(printf '%s' "$release" | python3 -c \
     'import json, sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
 fi

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""build-package ARCH BINARY BRAVE_ORIGIN_ZIP OUTDIR
+
+Stages Vector Origin the way apps/vector-origin/packaging/install lays it out,
+packs a pacman package, and writes the entries of a pacman repository (the
+sync database and the files database, under their plain .db/.files names as
+GitHub Releases needs) into OUTDIR.
+
+It uses only python, tar, bsdtar and zstd so it runs both in CI and on a
+phone, without needing Arch's makepkg.
+"""
+import gzip
+import hashlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+PKGNAME = "vector-origin"
+PKGDESC = "Vector Origin, a web browser UI on Brave Origin's engine (beta)"
+URL = "https://github.com/coffeecode3d/vector-origin"
+LICENSES = ("GPL-3.0-or-later", "MPL-2.0")
+DEPENDS = (
+    "glibc",
+    "gcc-libs",
+    "libxkbcommon",
+    "wayland",
+    "vulkan-icd-loader",
+    "fontconfig",
+    "gtk3",
+    "dbus",
+    "alsa-lib",
+    "libxss",
+    "nss",
+)
+OPTDEPENDS = ("xdg-utils: being the default browser",)
+CONFLICTS = ("denial-app-browser",)
+REPLACES = ("denial-app-browser",)
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+
+
+def run(args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def md5(path):
+    digest = hashlib.md5()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_tar_gz(path, entries):
+    """entries: list of (name, bytes); bytes None creates a directory."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+            else:
+                info.size = len(data)
+                info.mode = 0o644
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mtime = 0
+            tar.addfile(info, None if data is None else io.BytesIO(data))
+    with open(path, "wb") as out:
+        with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+            gz.write(raw.getvalue())
+
+
+def list_files(staging):
+    """All installed paths relative to the package root, dirs ending in /."""
+    paths = []
+    for base, dirs, files in os.walk(staging):
+        dirs.sort()
+        files.sort()
+        rel_base = os.path.relpath(base, staging)
+        if rel_base == ".":
+            rel_base = ""
+            files = [f for f in files if f not in (".PKGINFO", ".MTREE")]
+        for name in dirs:
+            rel = os.path.join(rel_base, name) if rel_base else name
+            paths.append(rel + "/")
+        for name in files:
+            rel = os.path.join(rel_base, name) if rel_base else name
+            paths.append(rel)
+    return paths
+
+
+def section(key, values):
+    if not values:
+        return ""
+    return "%" + key + "%\n" + "\n".join(values) + "\n\n"
+
+
+def main():
+    if len(sys.argv) != 5:
+        raise SystemExit("usage: build-package ARCH BINARY BRAVE_ORIGIN_ZIP OUTDIR")
+    arch, binary, engine_zip, outdir = sys.argv[1:]
+    if arch not in ("aarch64", "x86_64"):
+        raise SystemExit(f"unsupported architecture: {arch}")
+    binary = Path(binary).resolve()
+    engine_zip = Path(engine_zip).resolve()
+    outdir = Path(outdir).resolve()
+    for path in (binary, engine_zip):
+        if not path.is_file():
+            raise SystemExit(f"missing {path}")
+
+    release = {}
+    for line in (ROOT / "apps/vector-origin/brave-origin/RELEASE").read_text().splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            release[key.strip()] = value.strip()
+    version = release["version"]
+    pkgver = f"0.6.0.{version}-1"
+    pkgfilename = f"{PKGNAME}-{pkgver}-{arch}.pkg.tar.zst"
+    epoch = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
+    packager = os.environ.get("PACKAGER", "Vector Origin <vector-origin@users.noreply.github.com>")
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="vector-origin-pkg-"))
+    try:
+        staging = work / "root"
+        staging.mkdir()
+
+        # The same layout and permissions as the Arch package.
+        run([str(ROOT / "apps/vector-origin/packaging/install"),
+             str(staging), str(binary), str(engine_zip), arch])
+
+        # Normalise timestamps so the package and its mtree agree.
+        installed_size = 0
+        for base, dirs, files in os.walk(staging):
+            os.utime(base, (epoch, epoch))
+            for name in dirs:
+                os.utime(os.path.join(base, name), (epoch, epoch))
+            for name in files:
+                path = os.path.join(base, name)
+                installed_size += os.lstat(path).st_size
+                if not os.path.islink(path):
+                    os.utime(path, (epoch, epoch), follow_symlinks=False)
+                else:
+                    try:
+                        os.utime(path, (epoch, epoch), follow_symlinks=False)
+                    except (NotImplementedError, OSError):
+                        pass
+
+        pkginfo_lines = [
+            f"pkgname = {PKGNAME}",
+            f"pkgbase = {PKGNAME}",
+            "xdata = pkgtype=pkg",
+            f"pkgver = {pkgver}",
+            f"pkgdesc = {PKGDESC}",
+            f"url = {URL}",
+            f"builddate = {epoch}",
+            f"packager = {packager}",
+            f"size = {installed_size}",
+            f"arch = {arch}",
+        ]
+        pkginfo_lines += [f"license = {value}" for value in LICENSES]
+        pkginfo_lines += [f"replaces = {value}" for value in REPLACES]
+        pkginfo_lines += [f"conflict = {value}" for value in CONFLICTS]
+        pkginfo_lines += [f"depend = {value}" for value in DEPENDS]
+        pkginfo_lines += [f"optdepend = {value}" for value in OPTDEPENDS]
+        pkginfo_lines += ["makedepend = cargo", "makedepend = python"]
+        (staging / ".PKGINFO").write_text("\n".join(pkginfo_lines) + "\n")
+
+        run(["bsdtar", "-czf", ".MTREE", "--format=mtree",
+             "--options=!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link",
+             ".PKGINFO", "usr"], cwd=staging)
+
+        # Outer package tar: .PKGINFO, .MTREE and usr/ at the root, root-owned.
+        package_tar = work / "package.tar"
+        with tarfile.open(package_tar, "w", format=tarfile.PAX_FORMAT) as tar:
+            def add(path, arcname):
+                info = tar.gettarinfo(str(path), arcname)
+                info.uid = info.gid = 0
+                info.uname = info.gname = "root"
+                info.mtime = epoch
+                if info.isfile():
+                    with open(path, "rb") as f:
+                        tar.addfile(info, f)
+                else:
+                    tar.addfile(info)
+
+            for name in (".PKGINFO", ".MTREE"):
+                add(staging / name, name)
+            for base, dirs, files in os.walk(staging):
+                dirs.sort()
+                files.sort()
+                rel_base = os.path.relpath(base, staging)
+                if rel_base == ".":
+                    rel_base = ""
+                    # Skip the package metadata handled above.
+                    files = [f for f in files if f not in (".PKGINFO", ".MTREE")]
+                for name in dirs:
+                    rel = os.path.join(rel_base, name) if rel_base else name
+                    add(os.path.join(base, name), rel)
+                for name in files:
+                    rel = os.path.join(rel_base, name) if rel_base else name
+                    add(os.path.join(base, name), rel)
+
+        package_path = outdir / pkgfilename
+        run(["zstd", "-q", "-T0", "-15", "-f", "-o", str(package_path), str(package_tar)])
+        package_tar.unlink()
+
+        compressed_size = package_path.stat().st_size
+        digest_sha256 = sha256(package_path)
+        digest_md5 = md5(package_path)
+        files = list_files(staging)
+
+        desc = [
+            section("FILENAME", [pkgfilename]),
+            section("NAME", [PKGNAME]),
+            section("BASE", [PKGNAME]),
+            section("VERSION", [pkgver]),
+            section("DESC", [PKGDESC]),
+            section("GROUPS", []),
+            section("CSIZE", [str(compressed_size)]),
+            section("ISIZE", [str(installed_size)]),
+            section("MD5SUM", [digest_md5]),
+            section("SHA256SUM", [digest_sha256]),
+            section("PGPSIG", []),
+            section("URL", [URL]),
+            section("LICENSE", list(LICENSES)),
+            section("ARCH", [arch]),
+            section("BUILDDATE", [str(epoch)]),
+            section("PACKAGER", [packager]),
+            section("REPLACES", list(REPLACES)),
+            section("CONFLICTS", list(CONFLICTS)),
+            section("PROVIDES", []),
+            section("DEPENDS", list(DEPENDS)),
+            section("OPTDEPENDS", list(OPTDEPENDS)),
+            section("MAKEDEPENDS", ["cargo", "python"]),
+            section("CHECKDEPENDS", []),
+        ]
+        dirname = f"{PKGNAME}-{pkgver}"
+        desc_bytes = "".join(desc).encode()
+        files_bytes = ("%FILES%\n" + "\n".join(files) + "\n").encode()
+
+        db_gz = outdir / f"{PKGNAME}.db.tar.gz"
+        files_gz = outdir / f"{PKGNAME}.files.tar.gz"
+        write_tar_gz(db_gz, [(f"{dirname}/", None), (f"{dirname}/desc", desc_bytes)])
+        write_tar_gz(files_gz, [(f"{dirname}/", None),
+                                (f"{dirname}/files", files_bytes),
+                                (f"{dirname}/desc", desc_bytes)])
+        # GitHub Releases cannot serve symlinks, so publish the named copies.
+        shutil.copyfile(db_gz, outdir / f"{PKGNAME}.db")
+        shutil.copyfile(files_gz, outdir / f"{PKGNAME}.files")
+
+        print(f"built {package_path} ({compressed_size} bytes)")
+        print(f"  installed size {installed_size} bytes, {len(files)} entries")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

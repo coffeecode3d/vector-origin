@@ -6,6 +6,28 @@ Vector5's UI is drawn by a GPUI app (`apps/vector-origin`, forked from the
 Denial `apps/vector5` source on the phone). Firefox was only ever the engine
 and page surface behind that UI. Here Brave Origin takes Firefox's place.
 
+## Install on Arch (pacman repository)
+
+Prebuilt packages for aarch64 phones and x86_64 are published in a pacman
+repository served from GitHub Releases. One command adds the repository to
+pacman and installs Vector Origin:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/coffeecode3d/vector-origin/main/tools/install.sh | sudo sh
+```
+
+It writes `/etc/pacman.d/vector-origin.conf` (`Server =
+https://github.com/coffeecode3d/vector-origin/releases/download/repo-aarch64`
+or `repo-x86_64`, `SigLevel = Optional TrustAll`), adds its `Include` to
+`/etc/pacman.conf` once, syncs pacman and installs `vector-origin`. From then
+on `vector-origin` appears in `pacman -Ss` and updates with the engine releases
+through `sudo pacman -Syu`. The package is unsigned; it is fetched over HTTPS
+from this repository's GitHub Releases.
+
+The package installs `/usr/lib/vector-origin/vector-origin`, the desktop entry
+and icon, and the pinned Brave Origin release under
+`/usr/lib/vector-origin/brave-origin/` (about 180 MB compressed).
+
 ## Why Brave Origin
 
 Gecko does not get along with the Pixel 7 Pro's hardware; even after all the
@@ -100,12 +122,19 @@ browsers, which run smoothly on the same phone.
   - Verified: running `brave-origin/update` on the phone moved `RELEASE`
     from 1.101.63 to 1.101.68 with both checksums, and the staging package
     install produced `/usr/lib/vector-origin/{vector-origin,brave-origin/}`.
-  - On this phone, until packages are published through the Phonewave/CI
-    pipeline, the fallback root timer (`tools/vector-origin-engine-update.timer`)
-    remains installed and manages the same Brave Origin 1.101.68 under
-    `/opt/vector-origin-engine`; the app prefers a bundled engine when one is
-    beside it, otherwise it compares the managed engine with the system
-    `brave-origin-bin` package and runs whichever reports the newer version.
+  - `.github/workflows/publish.yml` builds x86_64 and aarch64 packages on
+    GitHub's native runners for every push to `main`, and refreshes the
+    `repo-x86_64` / `repo-aarch64` GitHub Releases. `tools/build-package`
+    stages the same layout as `packaging/install`, packs a `.pkg.tar.zst`
+    without needing Arch's makepkg, and writes `vector-origin.db` and
+    `vector-origin.files`; `apps/vector-origin/brave-origin/update` is
+    followed by the publish workflow from the update workflow. The GPUI fork
+    (`coffeecode3d/gpui`, branch `vector-origin`) is cloned beside the build
+    where `apps/vector-origin/Cargo.toml`'s relative path expects it.
+  - The package's `pkgver` is `0.6.0.<Brave Origin version>`, so a new engine
+    release publishes a newer package that `pacman -Syu` picks up. The app
+    prefers the bundled engine beside its binary and otherwise falls back to
+    the managed `/opt/vector-origin-engine` or system `brave-origin-bin`.
 - **Small performance pass**: the fit-detection script no longer polls every
   video/canvas every 400 ms on busy pages (bounded checks while loading, then
   a low-frequency capped scan), removing steady layout reads while scrolling

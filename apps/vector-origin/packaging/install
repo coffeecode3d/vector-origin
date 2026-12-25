@@ -9,7 +9,8 @@ trap 'rm -rf "$work"' EXIT
 bsdtar -xf "$3" -C "$work"
 "$app/brave-origin/assemble" "$work" "$4"
 install -Dm755 "$2" "$lib/vector-origin"
-mkdir -p "$lib"
+mkdir -p "$lib" "$root/usr/bin"
+ln -sfn /usr/lib/vector-origin/vector-origin "$root/usr/bin/vector-origin"
 cp -a --no-preserve=ownership "$work" "$lib/brave-origin"
 desktop=$root/usr/share/applications/org.denialwm.VectorOrigin.desktop
 install -Dm644 "$app/org.denialwm.VectorOrigin.desktop" "$desktop"
