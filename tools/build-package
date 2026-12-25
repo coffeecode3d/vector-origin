@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -148,20 +149,18 @@ def main():
 
         # Normalise timestamps so the package and its mtree agree.
         installed_size = 0
+        epoch_ns = epoch * 1_000_000_000
         for base, dirs, files in os.walk(staging):
-            os.utime(base, (epoch, epoch))
+            os.utime(base, ns=(epoch_ns, epoch_ns))
             for name in dirs:
-                os.utime(os.path.join(base, name), (epoch, epoch))
+                os.utime(os.path.join(base, name), ns=(epoch_ns, epoch_ns))
             for name in files:
                 path = os.path.join(base, name)
                 installed_size += os.lstat(path).st_size
-                if not os.path.islink(path):
-                    os.utime(path, (epoch, epoch), follow_symlinks=False)
-                else:
-                    try:
-                        os.utime(path, (epoch, epoch), follow_symlinks=False)
-                    except (NotImplementedError, OSError):
-                        pass
+                try:
+                    os.utime(path, ns=(epoch_ns, epoch_ns), follow_symlinks=False)
+                except (NotImplementedError, OSError):
+                    pass
 
         pkginfo_lines = [
             f"pkgname = {PKGNAME}",
@@ -183,9 +182,19 @@ def main():
         pkginfo_lines += ["makedepend = cargo", "makedepend = python"]
         (staging / ".PKGINFO").write_text("\n".join(pkginfo_lines) + "\n")
 
-        run(["bsdtar", "-czf", ".MTREE", "--format=mtree",
+        # Build the mtree as the package will install it: root-owned, like the
+        # outer tar, even though staging ran as an ordinary user.
+        mtree = subprocess.run(
+            ["bsdtar", "-cf", "-", "--format=mtree",
              "--options=!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link",
-             ".PKGINFO", "usr"], cwd=staging)
+             ".PKGINFO", "usr"],
+            cwd=staging, check=True, capture_output=True).stdout.decode()
+        mtree = re.sub(r"\buid=\d+", "uid=0", mtree)
+        mtree = re.sub(r"\bgid=\d+", "gid=0", mtree)
+        mtree = re.sub(r"\btime=(\d+)\.\d+", r"time=\1", mtree)
+        with open(staging / ".MTREE", "wb") as out:
+            with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+                gz.write(mtree.encode())
 
         # Outer package tar: .PKGINFO, .MTREE and usr/ at the root, root-owned.
         package_tar = work / "package.tar"
