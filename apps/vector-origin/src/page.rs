@@ -450,7 +450,8 @@ struct Toplevel {
     /// Hides Firefox's own full-window placeholder layer from Denial's window
     /// layers; its content subsurfaces still draw. `null()` without the global.
     modifier: client::ObjectId,
-    /// A page has the whole screen: the browser makes room for it.
+    /// A page went fullscreen and Chromium hid its own toolbar: the page
+    /// takes the whole window and the top chrome is not cropped.
     fullscreen: bool,
 }
 
@@ -548,7 +549,8 @@ impl Display {
     /// rectangle given in 24.8 fixed point buffer coordinates.
     fn cropped_source(&self, raw: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
         let (x, y, w, h) = raw;
-        if self.chrome <= 0.0 || self.rect.width <= 0 {
+        let fullscreen = self.toplevels.iter().any(|toplevel| toplevel.fullscreen);
+        if fullscreen || self.chrome <= 0.0 || self.rect.width <= 0 {
             return raw;
         }
         let crop = (self.chrome as f64 * w as f64 / self.rect.width as f64).round() as i32;
@@ -814,11 +816,17 @@ impl Display {
         let window = self.toplevels.iter_mut().find(|window| window.id == *id);
         if let Some(window) = window {
             window.fullscreen = fullscreen;
-            self.lay_out(handle);
         }
+        // In fullscreen Chromium hides its own toolbar, so the page is the
+        // whole window and there is no top chrome to crop. The app's page
+        // script tells our window to go fullscreen too.
+        self.lay_out(handle);
+        self.apply_viewports();
+        let (top, blocked) = (self.input_top, self.input_blocked);
+        self.set_input_region(top, blocked);
     }
 
-    /// Gives Firefox's windows the page's place and size.
+    /// Gives the browser's window the page's place and size.
     fn lay_out(&mut self, handle: &Handle) {
         for toplevel in &self.toplevels {
             let size = if toplevel.fullscreen {
@@ -836,7 +844,11 @@ impl Display {
                 [Argument::Int(self.rect.x), Argument::Int(self.rect.y)],
             );
             self.serial += 1;
-            let height = self.rect.height + self.chrome.round() as i32;
+            let height = if toplevel.fullscreen {
+                self.rect.height
+            } else {
+                self.rect.height + self.chrome.round() as i32
+            };
             let _ = handle.send_event(message(
                 toplevel.id.clone(),
                 0,

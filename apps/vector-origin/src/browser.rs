@@ -807,11 +807,15 @@ impl Browser {
                 }
             },
             Event::Fullscreen(on) => {
-                self.fullscreen = on;
-                self.reset_bar();
-                if window.is_fullscreen() != on {
-                    window.toggle_fullscreen();
+                if self.fullscreen != on {
+                    self.fullscreen = on;
+                    self.reset_bar();
+                    if window.is_fullscreen() != on {
+                        window.toggle_fullscreen();
+                    }
+                    cx.notify();
                 }
+                return;
             }
             Event::Unask(id) => self.asks.retain(|ask| ask.id != id),
             Event::List(list, rows) => self.take_list(list, rows),
@@ -1885,6 +1889,12 @@ impl Browser {
     /// Escape: out of whatever is up, but it is no way back: a page has uses
     /// of its own for it.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen {
+            if let Some(engine) = &self.engine {
+                engine.leave_fullscreen();
+            }
+            return;
+        }
         let up = self.menu.is_some()
             || self.tray.is_some()
             || self.sheet.is_some()

@@ -715,6 +715,27 @@ const SCROLL_JS: &str = r#"
   // check; checking layout of every video/canvas on a busy feed is not free.
   for (const ms of [120, 320, 750, 1600, 3200]) setTimeout(reportFit, ms);
   setInterval(reportFit, 2000);
+
+  // A site entering fullscreen (a video, a game, an image viewer) becomes
+  // our window's fullscreen too; the browser's own chrome is gone.
+  let lastFull = null;
+  const reportFull = () => {
+    if (window.top !== window) return;
+    const on = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (on === lastFull || !window.__denial) return;
+    lastFull = on;
+    window.__denial(JSON.stringify({ event: 'fullscreen', on }));
+  };
+  document.addEventListener('fullscreenchange', reportFull);
+  document.addEventListener('webkitfullscreenchange', reportFull);
+  document.addEventListener('DOMContentLoaded', reportFull, { once: true });
+  window.addEventListener('load', reportFull, { once: true });
+  window.addEventListener('pagehide', () => {
+    if (lastFull && window.__denial) {
+      lastFull = false;
+      window.__denial(JSON.stringify({ event: 'fullscreen', on: false }));
+    }
+  });
 })();
 "#;
 
@@ -2740,6 +2761,15 @@ impl Backend {
                                         tab,
                                         fit: payload["fit"].as_bool().unwrap_or(false),
                                     });
+                                }
+                            }
+                            Some("fullscreen") => {
+                                if let Some(tab) = tab
+                                    && (self.active_tab.is_none() || self.active_tab == Some(tab))
+                                {
+                                    self.send_event(Event::Fullscreen(
+                                        payload["on"].as_bool().unwrap_or(false),
+                                    ));
                                 }
                             }
                             Some("login") => {

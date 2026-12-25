@@ -110,6 +110,14 @@ browsers, which run smoothly on the same phone.
   video/canvas every 400 ms on busy pages (bounded checks while loading, then
   a low-frequency capped scan), removing steady layout reads while scrolling
   heavy feeds.
+- **True HTML5 fullscreen**: the page script reports `fullscreenchange` from
+  the top frame; the app toggles its own window fullscreen, hides the bar and
+  gives the page the whole screen. `page.rs` now tracks Chromium's fullscreen
+  state, stops cropping the top toolbar in fullscreen, and configures the page
+  to the full rect, so Chromium's viewport stays exact on entry and exit
+  (previously a fullscreen session could leave the viewport taller than its
+  display rect, scaling every page, cutting tops and causing constant scroll
+  lag). Hardware Back/Escape leaves fullscreen.
 - Verified live on the Pixel 7 Pro: loading `https://example.org/`, tapping
   its Learn More link to iana.org with the address bar following, opening a
   new tab from the tabs grid, loading Wikipedia from a suggestion, tab
