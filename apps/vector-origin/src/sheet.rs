@@ -257,7 +257,9 @@ impl Browser {
         };
         let id = sheet.ask.id;
         self.asks.retain(|ask| ask.id != id);
-        if let Some(engine) = &self.engine {
+        if id < 0 {
+            self.own_answered(answer, window, cx);
+        } else if let Some(engine) = &self.engine {
             engine.answer(id, answer);
         }
         window.focus(&self.focus_handle, cx);

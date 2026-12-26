@@ -1,18 +1,19 @@
-//! The home's suggestions, as large as they are used and as small as they are
+//! The home's shortcuts, as large as they are used and as small as they are
 //! in an empty tab's card, with every size of the zoom between the two.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use denial_look::mobile::CONTENT_EDGE;
 use denial_look::{Look, mobile::ISLAND_GAP};
-use denial_look_gpui::{control_radius, island, say, solid};
+use denial_look_gpui::{Icon, control_radius, icon, island, say, solid};
 use gpui::{
-    AnyElement, AvailableSpace, Bounds, Div, FontWeight, Image, ImageFormat, Pixels, canvas, div,
-    img, point, prelude::*, px, size,
+    AnyElement, AvailableSpace, Bounds, Div, FontWeight, Pixels, canvas, div, img, point, prelude::*,
+    px, size,
 };
 
-/// A suggestion's tile.
+use crate::sites::{MOST, Site};
+
+/// A shortcut's tile.
 const TILE: f32 = 56.0;
 const COLUMNS: u16 = 4;
 /// The home's widest, for a window turned to landscape.
@@ -20,65 +21,16 @@ pub const COLUMN: f32 = 560.0;
 /// A line of its small text.
 const LINE: f32 = 19.0;
 
-pub struct Site {
-    pub name: &'static str,
-    pub url: &'static str,
-    pub icon: Arc<Image>,
-    /// The icon is a shape of its own, not a whole tile.
-    pub inset: bool,
+/// How many tiles there are: a shortcut's each, and one to add another.
+pub fn places(sites: &[Site]) -> usize {
+    sites.len() + usize::from(sites.len() < MOST)
 }
 
-impl Site {
-    /// Whether a tab at `host` is at this site.
-    pub fn is_at(&self, host: &str) -> bool {
-        fn own(host: &str) -> &str {
-            let host = host.strip_prefix("m.").unwrap_or(host);
-            host.strip_prefix("www.").unwrap_or(host)
-        }
-        let site = self
-            .url
-            .strip_prefix("https://")
-            .unwrap_or(self.url)
-            .trim_end_matches('/');
-        own(host) == own(site)
-    }
-}
-
-pub fn sites() -> Rc<[Site]> {
-    macro_rules! site {
-        ($name:literal, $url:literal, $file:literal, $inset:literal) => {
-            Site {
-                name: $name,
-                url: $url,
-                icon: Arc::new(Image::from_bytes(
-                    ImageFormat::Png,
-                    include_bytes!(concat!("../sites/", $file, ".png")).to_vec(),
-                )),
-                inset: $inset,
-            }
-        };
-    }
-    Rc::new([
-        site!("Google", "https://www.google.com/", "google", false),
-        site!("YouTube", "https://m.youtube.com/", "youtube", false),
-        site!(
-            "Wikipedia",
-            "https://www.wikipedia.org/",
-            "wikipedia",
-            false
-        ),
-        site!("Reddit", "https://www.reddit.com/", "reddit", true),
-        site!("DuckDuckGo", "https://duckduckgo.com/", "duckduckgo", true),
-        site!("Amazon", "https://www.amazon.com/", "amazon", false),
-        site!("Facebook", "https://m.facebook.com/", "facebook", true),
-        site!("eBay", "https://www.ebay.com/", "ebay", false),
-    ])
-}
-
-/// The island of suggestions at `scale`, its text as clear as `labels` says:
+/// The island of shortcuts at `scale`, its text as clear as `labels` says:
 /// text keeps its size, since each size would be drawn anew, and leaves
-/// instead. `tile` makes each tile what it is to a finger.
-pub fn suggestions(
+/// instead. `tile` makes each tile what it is to a finger, the one after the
+/// last being to add another.
+pub fn shortcuts(
     look: &Look,
     sites: &[Site],
     scale: f32,
@@ -97,11 +49,50 @@ pub fn suggestions(
             .line_height(px(LINE))
             .when(labels > 0.0, |line| line.opacity(labels).child(words))
     };
-    let tiles: Vec<_> = sites
-        .iter()
-        .enumerate()
-        .map(|(index, site)| {
-            let side = if site.inset { TILE - 18.0 } else { TILE };
+    let tiles: Vec<_> = (0..places(sites))
+        .map(|index| {
+            let site = sites.get(index);
+            let picture = match site {
+                None => div()
+                    .size(at(TILE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius)
+                    .bg(denial_look_gpui::color(look.palette.foreground, 0.09))
+                    .child(icon(
+                        Icon::Plus,
+                        at(TILE * 0.4),
+                        solid(look.palette.secondary),
+                    )),
+                Some(site) => match &site.icon {
+                    Some(own) => {
+                        let side = if own.inset { TILE - 18.0 } else { TILE };
+                        div()
+                            .size(at(TILE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(radius)
+                            .bg(gpui::white())
+                            .child(img(own.image.clone()).size(at(side)).rounded(radius))
+                    }
+                    None => {
+                        let letter: String = site.name.chars().take(1).collect();
+                        div()
+                            .size(at(TILE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(radius)
+                            .bg(denial_look_gpui::color(look.palette.foreground, 0.16))
+                            .text_size(at(TILE * 0.45))
+                            .line_height(at(TILE * 0.6))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(gpui::SharedString::from(letter.to_uppercase()))
+                    }
+                },
+            };
             let face = div()
                 .flex()
                 .flex_col()
@@ -109,17 +100,14 @@ pub fn suggestions(
                 .gap(at(6.))
                 .py(at(8.))
                 .rounded(radius)
-                .child(
-                    div()
-                        .size(at(TILE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(radius)
-                        .bg(gpui::white())
-                        .child(img(site.icon.clone()).size(at(side)).rounded(radius)),
-                )
-                .child(text(site.name.into()).justify_center());
+                .child(picture)
+                .child(match site {
+                    Some(site) => div()
+                        .w_full()
+                        .px(at(2.))
+                        .child(text(site.name.clone()).truncate().text_center().block()),
+                    None => text(say("Add")).justify_center(),
+                });
             tile(face, index)
         })
         .collect();
@@ -132,7 +120,7 @@ pub fn suggestions(
         .flex_col()
         .gap(at(8.))
         .child(
-            text(say("Suggestions").to_uppercase().into())
+            text(say("Shortcuts").to_uppercase().into())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(solid(look.accent_text)),
         )
@@ -156,7 +144,7 @@ pub fn small(
             let across = (f32::from(page.width) - 2.0 * CONTENT_EDGE).min(COLUMN) * scale;
             let mut home = div()
                 .w(px(across))
-                .child(suggestions(&look, &sites, scale, labels, |tile, _| {
+                .child(shortcuts(&look, &sites, scale, labels, |tile, _| {
                     tile.into_any_element()
                 }))
                 .into_any_element();

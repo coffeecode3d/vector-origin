@@ -120,15 +120,27 @@ pub enum Event {
         tab: i64,
         away: bool,
     },
+    /// The icon found for a shortcut's website.
+    SiteIcon {
+        url: String,
+        png: Vec<u8>,
+        inset: bool,
+    },
     /// A tab's page is drawn at the greater height it was given.
     Grown(i64),
     /// Firefox is gone.
     Stopped,
 }
 
-/// The settings, which Firefox keeps.
+#[derive(Clone)]
+pub struct SearchEngine {
+    pub name: SharedString,
+    pub url: Option<SharedString>,
+}
+
+/// The settings, which Vector Origin keeps.
 pub struct Settings {
-    pub engines: Vec<SharedString>,
+    pub engines: Vec<SearchEngine>,
     pub engine: SharedString,
     /// Strict tracking protection.
     pub strict: bool,
@@ -363,6 +375,11 @@ impl Engine {
         self.send(json!({ "cmd": "share", "tab": tab }));
     }
 
+    /// Looks for the icon of a website shortcut: `Event::SiteIcon`.
+    pub fn site_icon(&self, url: &str) {
+        self.send(json!({ "cmd": "siteIcon", "url": url }));
+    }
+
     /// Finds `text` in a tab's page: `Event::Found`. Again with the same text
     /// goes on to the next, or the one before. No text ends it.
     pub fn find(&self, tab: i64, text: &str, before: bool) {
@@ -415,6 +432,21 @@ impl Engine {
     /// Changes a setting; the settings come back as they are then.
     pub fn set(&self, name: &str, value: impl Into<Value>) {
         self.send(json!({ "cmd": "set", "name": name, "value": value.into() }));
+    }
+
+    /// Adds a custom search engine and makes it the default.
+    pub fn add_engine(&self, name: &str, url: &str) {
+        self.send(json!({ "cmd": "addEngine", "name": name, "url": url }));
+    }
+
+    /// Updates an existing custom search engine.
+    pub fn edit_engine(&self, was: &str, name: &str, url: &str) {
+        self.send(json!({ "cmd": "editEngine", "name": name, "url": url, "was": was }));
+    }
+
+    /// Removes a custom search engine.
+    pub fn remove_engine(&self, name: &str) {
+        self.send(json!({ "cmd": "removeEngine", "name": name }));
     }
 
     /// Shows a list with `text` in its rows, and follows it: `Event::List`.
@@ -718,6 +750,27 @@ const SCROLL_JS: &str = r#"
 
   let last = window.scrollY || 0;
   let away = false;
+  const announce = (now) => {
+    if (now !== away) {
+      away = now;
+      if (window.__denial) {
+        window.__denial(JSON.stringify({ event: 'scroll', away }));
+      }
+    }
+  };
+  // Tell the window where a fresh document is: at its top the bar belongs on
+  // screen, even when the previous page left it hidden.
+  const syncScroll = () => {
+    last = window.scrollY || 0;
+    announce(last > 40);
+  };
+  if (document.readyState === 'loading') {
+    announce(false);
+    document.addEventListener('DOMContentLoaded', syncScroll, { once: true });
+  } else {
+    syncScroll();
+  }
+  window.addEventListener('pageshow', syncScroll);
   window.addEventListener('scroll', () => {
     if (window.top !== window) return;
     const y = window.scrollY || 0;
@@ -725,12 +778,7 @@ const SCROLL_JS: &str = r#"
     if (Math.abs(d) < 8) return;
     last = y;
     let now = d > 0 && y > 40;
-    if (now !== away) {
-      away = now;
-      if (window.__denial) {
-        window.__denial(JSON.stringify({ event: 'scroll', away }));
-      }
-    }
+    announce(now);
   }, { passive: true });
 
   // An immersive page with a viewport-filling video or canvas (Shorts,
@@ -905,9 +953,16 @@ enum Pending {
     ChromeProbe,
 }
 
+#[derive(Clone)]
+struct SearchEngineState {
+    name: String,
+    /// None for one built in; the template for a custom one.
+    url: Option<String>,
+}
+
 struct SettingsState {
-    engines: Vec<&'static str>,
-    engine: &'static str,
+    engines: Vec<SearchEngineState>,
+    engine: String,
     strict: bool,
     https_only: bool,
 }
@@ -915,12 +970,139 @@ struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
-            engines: vec!["Google", "Brave Search", "DuckDuckGo", "Bing"],
-            engine: "Google",
+            engines: [
+                ("Google", None),
+                ("Brave Search", None),
+                ("DuckDuckGo", None),
+                ("Bing", None),
+            ]
+            .into_iter()
+            .map(|(name, url)| SearchEngineState {
+                name: name.to_owned(),
+                url: url.map(str::to_owned),
+            })
+            .collect(),
+            engine: "Google".to_owned(),
             strict: false,
             https_only: false,
         }
     }
+}
+
+impl SettingsState {
+    fn load(data_dir: &Path) -> Self {
+        let mut settings = Self::default();
+        let Ok(text) = std::fs::read_to_string(data_dir.join("settings.json")) else {
+            return settings;
+        };
+        let Ok(saved) = serde_json::from_str::<Value>(&text) else {
+            return settings;
+        };
+        if let Some(custom) = saved["engines"].as_array() {
+            for engine in custom {
+                let (Some(name), Some(url)) = (engine["name"].as_str(), engine["url"].as_str()) else {
+                    continue;
+                };
+                if engine["custom"] == true && !name.trim().is_empty() && url.contains("%s") {
+                    settings.engines.push(SearchEngineState {
+                        name: name.to_owned(),
+                        url: Some(url.to_owned()),
+                    });
+                }
+            }
+        }
+        if let Some(engine) = saved["engine"].as_str()
+            && settings.engines.iter().any(|entry| entry.name == engine)
+        {
+            settings.engine = engine.to_owned();
+        }
+        settings.strict = saved["strict"].as_bool().unwrap_or(false);
+        settings.https_only = saved["httpsOnly"].as_bool().unwrap_or(false);
+        settings
+    }
+
+    fn save(&self, data_dir: &Path) {
+        let custom: Vec<Value> = self
+            .engines
+            .iter()
+            .filter(|entry| entry.url.is_some())
+            .map(|entry| {
+                json!({
+                    "custom": true,
+                    "name": entry.name,
+                    "url": entry.url,
+                })
+            })
+            .collect();
+        let value = json!({
+            "engines": custom,
+            "engine": self.engine,
+            "strict": self.strict,
+            "httpsOnly": self.https_only,
+        });
+        let _ = std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string_pretty(&value).unwrap_or_default(),
+        );
+    }
+
+    fn template(&self) -> &str {
+        let Some(entry) = self.engines.iter().find(|entry| entry.name == self.engine) else {
+            return "https://www.google.com/search?q=%s";
+        };
+        match entry.url.as_deref() {
+            Some(url) => url,
+            None => match self.engine.as_str() {
+                "Brave Search" => "https://search.brave.com/search?q=%s",
+                "DuckDuckGo" => "https://duckduckgo.com/?q=%s",
+                "Bing" => "https://www.bing.com/search?q=%s",
+                _ => "https://www.google.com/search?q=%s",
+            },
+        }
+    }
+}
+
+/// Finds a website's icon over HTTPS: its touch icon, or its favicon, made
+/// small enough to keep with a shortcut.
+fn fetch_site_icon(url: &str) -> Option<(Vec<u8>, bool)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+        None => format!("{}://{}", parsed.scheme(), host),
+    };
+    let candidates = [
+        ("/apple-touch-icon.png", false),
+        ("/apple-touch-icon-precomposed.png", false),
+        ("/favicon.ico", true),
+    ];
+    for (path, inset) in candidates {
+        let fetched = Command::new("curl")
+            .args([
+                "-fsSL", "--max-time", "8", "--max-filesize", "2097152",
+                "-A", MOBILE_UA,
+            ])
+            .arg(format!("{origin}{path}"))
+            .stderr(Stdio::null())
+            .output();
+        let Ok(output) = fetched else { continue };
+        if !output.status.success() || output.stdout.is_empty() {
+            continue;
+        }
+        let Ok(image) = image::load_from_memory(&output.stdout) else {
+            continue;
+        };
+        let resized = image.resize(128, 128, image::imageops::FilterType::Lanczos3);
+        let mut png = Vec::new();
+        if resized
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .is_ok()
+            && !png.is_empty()
+        {
+            return Some((png, inset));
+        }
+    }
+    None
 }
 
 struct Backend {
@@ -1140,7 +1322,7 @@ impl Backend {
             next_ask: 1,
             asks: HashMap::new(),
             engine_version,
-            settings: SettingsState::default(),
+            settings: SettingsState::load(&data_dir),
             chrome_probed: false,
             chrome_sent: false,
             active_tab: None,
@@ -1850,18 +2032,25 @@ impl Backend {
             }
         }
         let query: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
-        let base = match self.settings.engine {
-            "Brave Search" => "https://search.brave.com/search?q=",
-            "DuckDuckGo" => "https://duckduckgo.com/?q=",
-            "Bing" => "https://www.bing.com/search?q=",
-            _ => "https://www.google.com/search?q=",
-        };
-        (format!("{base}{query}"), true)
+        let url = self.settings.template().replace("%s", &query);
+        (url, true)
     }
 
     fn command(&mut self, request: Value) {
         let cmd = request["cmd"].as_str().unwrap_or_default().to_owned();
         match cmd.as_str() {
+            "siteIcon" => {
+                let url = request["url"].as_str().unwrap_or_default().to_owned();
+                if url.is_empty() {
+                    return;
+                }
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    if let Some((png, inset)) = fetch_site_icon(&url) {
+                        let _ = events.send_blocking(Event::SiteIcon { url, png, inset });
+                    }
+                });
+            }
             "load" => {
                 let tab = request["tab"].as_i64().unwrap_or(1);
                 let text = request["text"].as_str().unwrap_or_default().to_owned();
@@ -2052,15 +2241,74 @@ impl Backend {
                 let value = &request["value"];
                 match name {
                     "engine" => {
-                        if let Some(engine) = value.as_str() {
-                            if let Some(known) = self.settings.engines.iter().find(|e| **e == engine) {
-                                self.settings.engine = known;
-                            }
+                        if let Some(engine) = value.as_str()
+                            && self.settings.engines.iter().any(|entry| entry.name == engine)
+                        {
+                            self.settings.engine = engine.to_owned();
                         }
                     }
                     "strict" => self.settings.strict = value == true,
                     "httpsOnly" => self.settings.https_only = value == true,
                     _ => {}
+                }
+                self.save_settings();
+                self.send_settings();
+            }
+            "addEngine" => {
+                let name = request["name"].as_str().unwrap_or_default().trim().to_owned();
+                let url = request["url"].as_str().unwrap_or_default().trim().to_owned();
+                if !name.is_empty()
+                    && url.contains("%s")
+                    && !self.settings.engines.iter().any(|entry| entry.name == name)
+                {
+                    self.settings.engines.push(SearchEngineState {
+                        name: name.clone(),
+                        url: Some(url),
+                    });
+                    self.settings.engine = name;
+                    self.save_settings();
+                }
+                self.send_settings();
+            }
+            "editEngine" => {
+                let was = request["was"].as_str().unwrap_or_default().to_owned();
+                let name = request["name"].as_str().unwrap_or_default().trim().to_owned();
+                let url = request["url"].as_str().unwrap_or_default().trim().to_owned();
+                if !name.is_empty()
+                    && url.contains("%s")
+                    && !self
+                        .settings
+                        .engines
+                        .iter()
+                        .any(|entry| entry.name == name && entry.name != was)
+                    && let Some(entry) = self
+                        .settings
+                        .engines
+                        .iter_mut()
+                        .find(|entry| entry.name == was && entry.url.is_some())
+                {
+                    entry.name = name.clone();
+                    entry.url = Some(url);
+                    if self.settings.engine == was {
+                        self.settings.engine = name;
+                    }
+                    self.save_settings();
+                }
+                self.send_settings();
+            }
+            "removeEngine" => {
+                let name = request["name"].as_str().unwrap_or_default().to_owned();
+                if self
+                    .settings
+                    .engines
+                    .iter()
+                    .any(|entry| entry.name == name && entry.url.is_some())
+                {
+                    self.settings.engines.retain(|entry| entry.name != name);
+                    if self.settings.engine == name {
+                        self.settings.engine = "Google".to_owned();
+                    }
+                    self.save_settings();
                 }
                 self.send_settings();
             }
@@ -2336,15 +2584,22 @@ impl Backend {
         }
     }
 
+    fn save_settings(&self) {
+        self.settings.save(&self.data_dir);
+    }
+
     fn send_settings(&mut self) {
         self.send_event(Event::Settings(Settings {
             engines: self
                 .settings
                 .engines
                 .iter()
-                .map(|engine| SharedString::from(*engine))
+                .map(|engine| SearchEngine {
+                    name: SharedString::from(engine.name.clone()),
+                    url: engine.url.as_deref().map(SharedString::from),
+                })
                 .collect(),
-            engine: SharedString::from(self.settings.engine),
+            engine: SharedString::from(self.settings.engine.clone()),
             strict: self.settings.strict,
             https_only: self.settings.https_only,
             version: SharedString::from(self.engine_version.clone()),
@@ -2709,6 +2964,9 @@ impl Backend {
                         back: flags.0,
                         forward: flags.1,
                     });
+                    // A new document starts at its top, so bring the bar back
+                    // even when the page before it was scrolled down.
+                    self.send_event(Event::Scrolled { tab, away: false });
                     if let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(session)) {
                         self.pending.insert(id, Pending::HistoryForLocation {
                             tab,
@@ -2734,6 +2992,7 @@ impl Backend {
                         back: flags.0,
                         forward: flags.1,
                     });
+                    self.send_event(Event::Scrolled { tab, away: false });
                     if let Some(id) = self.send_cmd("Page.getNavigationHistory", json!({}), Some(session)) {
                         self.pending.insert(id, Pending::HistoryForLocation {
                             tab,

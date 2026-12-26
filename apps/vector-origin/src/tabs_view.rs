@@ -319,19 +319,16 @@ impl Browser {
                 solid(self.look.palette.secondary),
             ));
         }
-        match self.sites.iter().find(|site| site.is_at(&tab.host)) {
-            Some(site) => {
-                let side = if site.inset { TILE - 6.0 } else { TILE };
-                tile.bg(gpui::white())
-                    .child(img(site.icon.clone()).size(px(side)).rounded(radius))
-            }
-            None => {
-                let letter: String = tab.host.chars().take(1).collect();
-                tile.bg(control_fill(&self.look))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(letter.to_uppercase()))
-            }
+        if let Some(site) = crate::sites::icon_at(&self.sites, &tab.host) {
+            let side = if site.inset { TILE - 6.0 } else { TILE };
+            tile.bg(gpui::white())
+                .child(img(site.image.clone()).size(px(side)).rounded(radius))
+        } else {
+            let letter: String = tab.host.chars().take(1).collect();
+            tile.bg(control_fill(&self.look))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(SharedString::from(letter.to_uppercase()))
         }
     }
 }

@@ -42,7 +42,9 @@ use crate::default;
 use crate::engine::{Ask, Engine, Event, How, List, Settings, Sockets};
 use crate::find::Find;
 use crate::hero::{self, CardPlace, Hero};
-use crate::home::{self, COLUMN, Site, sites};
+use crate::home::{self, COLUMN};
+use crate::shortcuts::{self, Own, Saving};
+use crate::sites::{self, Site, SiteIcon};
 use crate::lists::Listed;
 use crate::menu::{self, Choice, Menu};
 use crate::notice::{self, Act, Notice};
@@ -136,7 +138,15 @@ pub struct Browser {
     pub(crate) searches: Searches,
     /// Those of them that go with what is typed.
     recent: Vec<SharedString>,
+    /// The shortcuts on the home.
     pub(crate) sites: Rc<[Site]>,
+    pub(crate) saving_sites: Saving,
+    /// The one that was removed last, and where it was.
+    pub(crate) removed: Option<(usize, Site)>,
+    /// Our own questions, whose ids are negative.
+    pub(crate) own_asks: i64,
+    pub(crate) own: Option<Own>,
+    pub(crate) own_at: Option<gpui::Point<gpui::Pixels>>,
     pub(crate) view: View,
     pub(crate) tabs: Vec<Tab>,
     /// The tab on screen; there is always one.
@@ -380,7 +390,12 @@ impl Browser {
             searching: false,
             searches: Searches::load(),
             recent: Vec::new(),
-            sites: sites(),
+            sites: sites::load(),
+            saving_sites: None,
+            removed: None,
+            own_asks: 0,
+            own: None,
+            own_at: None,
             view: View::Home,
             current,
             wait: Wait::Nothing,
@@ -589,6 +604,7 @@ impl Browser {
     pub fn close(&mut self, cx: &mut App) {
         self.saving = Task::ready(());
         tabs::save(&tabs::saved(&self.tabs));
+        self.save_shortcuts_now();
         let engine = self.engine.take();
         let mut page = self.page.take();
         if let Some(page) = &mut page {
@@ -718,6 +734,10 @@ impl Browser {
                     self.move_bar(away, cx);
                 }
                 return;
+            }
+            Event::SiteIcon { url, png, inset } => {
+                let icon = SiteIcon::new(png, inset);
+                return self.take_site_icon(|site| site.url == url, icon, cx);
             }
             Event::Fit { tab, fit } => {
                 if let Some(at) = self.tab_mut(tab)
@@ -1336,8 +1356,13 @@ impl Browser {
         id
     }
 
+    /// A computer's window with room for these: what is in it is for a pointer.
+    pub(crate) fn desk(&self) -> bool {
+        self.wide && !self.phone
+    }
+
     /// Says something at the bottom for a few seconds.
-    fn say_notice(
+    pub(crate) fn say_notice(
         &mut self,
         text: SharedString,
         button: Option<(SharedString, Act)>,
@@ -1392,6 +1417,7 @@ impl Browser {
                 }
             }
             Act::Undo => self.reopen(window, cx),
+            Act::Shortcut => self.restore_shortcut(cx),
             Act::Nothing => {}
         }
         self.close_notice(cx);
@@ -2776,19 +2802,56 @@ impl Browser {
             }))
     }
 
+    /// A finger resting on a shortcut tile brings its menu up.
+    fn held(&self, key: u64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let browser = cx.entity().downgrade();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                window.on_mouse_event(move |event: &gpui::LongPressEvent, phase, window, cx| {
+                    if phase.bubble()
+                        && event.phase == TouchPhase::Started
+                        && hitbox.is_hovered(window)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let at = event.start_position;
+                        let _ = browser.update(cx, |view, cx| view.ask_shortcut(key, at, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     fn home(&self, cx: &mut Context<Self>) -> Div {
         if self.over_page() {
             return self.over(cx);
         }
         let radius = control_radius(&self.look);
         let pressed = color(self.look.palette.foreground, PRESSED_FILL);
-        let suggestions = home::suggestions(&self.look, &self.sites, 1.0, 1.0, |tile, index| {
-            let url = self.sites[index].url;
-            tile.id(("site", index))
+        let suggestions = home::shortcuts(&self.look, &self.sites, 1.0, 1.0, |tile, index| {
+            let site = self.sites.get(index).cloned();
+            let key = site.as_ref().map_or(0, |site| site.key);
+            tile.id(("site", key))
+                .relative()
+                .min_w_0()
                 .rounded(radius)
                 .cursor_pointer()
                 .active(move |style| style.bg(pressed))
-                .on_click(cx.listener(move |this, _, window, cx| this.open(url, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| match &site {
+                    Some(site) => this.open(&site.url, window, cx),
+                    None => this.edit_shortcut(None, cx),
+                }))
+                .when(key > 0, |tile| {
+                    tile.on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.is_right_click() {
+                            this.ask_shortcut(key, event.position(), cx);
+                        }
+                    }))
+                    .child(self.held(key, cx))
+                })
                 .into_any_element()
         });
         let zoomed = self.hero.as_ref().is_some_and(|hero| hero.home);
@@ -3082,20 +3145,18 @@ impl Render for ContentScreen {
 
 #[cfg(test)]
 mod tests {
-    use crate::home::sites;
-
     #[test]
     fn a_tab_has_its_sites_icon() {
-        let at = |host| {
-            let sites = sites();
+        let sites = crate::sites::load();
+        let at = |host: &str| {
             sites
                 .iter()
                 .find(|site| site.is_at(host))
-                .map(|site| site.name)
+                .map(|site| site.name.to_string())
         };
-        assert_eq!(at("google.com"), Some("Google"));
-        assert_eq!(at("m.youtube.com"), Some("YouTube"));
-        assert_eq!(at("youtube.com"), Some("YouTube"));
+        assert_eq!(at("google.com").as_deref(), Some("Google"));
+        assert_eq!(at("m.youtube.com").as_deref(), Some("YouTube"));
+        assert_eq!(at("youtube.com").as_deref(), Some("YouTube"));
         assert_eq!(at("notgoogle.com"), None);
         assert_eq!(at(""), None);
     }

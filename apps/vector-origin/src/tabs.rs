@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use denial_look_gpui::say;
-use gpui::{RenderImage, SharedString};
+use gpui::{Image, ImageFormat, RenderImage, SharedString};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -105,7 +105,12 @@ impl Tab {
     }
 }
 
-/// `$XDG_DATA_HOME/vector5`: Firefox's profile and the tabs.
+/// The image of a site's icon, as stored for a shortcut.
+pub fn site_icon(png: Vec<u8>) -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::PNG, png))
+}
+
+/// `$XDG_DATA_HOME/vector-origin`: Brave's profile and the tabs.
 pub fn data_directory() -> io::Result<PathBuf> {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
