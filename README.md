@@ -170,6 +170,36 @@ browsers, which run smoothly on the same phone.
   and the About screen. The app launches from the launcher entry
   `org.denialwm.VectorOrigin.desktop`.
 
+### Engine refresh and Vector5 parity (26 December)
+
+- **GPUI updated**: the status-bar insets commit (`f81e0d2`) is in upstream
+  `denialwm/gpui` main; Vector Origin now builds against GPUI main
+  (`55932858`) with a refreshed `Cargo.lock`, and CI clones upstream GPUI
+  directly. The `-6` package was verified on the Pixel 7 Pro.
+- **System updates installed** on the phone: Denial `0.7.12`, Droidloom
+  `0.1.0-74`, Vector5 `2026.12.25.r37-1` and the December Phonewave packages.
+  The kernel stays `7.3.7+`: upstream moved to `perpetua/v7.4`, which is not in
+  `phonewave-boot`'s signed list for cheetah yet (cheetah boot images are still
+  unpublished).
+- **Bar stuck hidden fix**: a page scroll no longer leaves the top bar gone
+  after navigation. The injected script reports its real scroll state on load
+  and pageshow, and the engine resets the bar on `Page.frameNavigated` and
+  `Page.navigatedWithinDocument` (SPA route changes).
+- **Portable shortcuts**: `sites.rs` / `shortcuts.rs` / `home.rs` replace the
+  fixed suggestion grid with editable shortcuts (up to 16): right-click or
+  long-press for Edit / Move / Remove, Add tile, persistent `shortcuts.json`,
+  icons fetched from touch icon or favicon and resized to 128 px, with letter
+  tiles until an icon arrives.
+- **Custom search engines**: settings can add, edit and remove search engines
+  with a `%s` URL template; they are persisted in `settings.json` and used by
+  address-bar searches. Existing search history, closed-tab undo and lists are
+  kept.
+- **Still to port for full Vector5 scope**: web apps (`Add to home` / standalone
+  app windows), extension popups as a floating overlay, website rights and
+  screen-share picker, wide-window tab strip / tab dragging between windows /
+  settings and lists as tabs, desktop Picture-in-Picture, notice animations and
+  the phone loading ring.
+
 Still to do / known limits:
 
 - Private tabs are not isolated in a separate Chromium context yet.
