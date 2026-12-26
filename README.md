@@ -128,9 +128,10 @@ browsers, which run smoothly on the same phone.
     stages the same layout as `packaging/install`, packs a `.pkg.tar.zst`
     without needing Arch's makepkg, and writes `vector-origin.db` and
     `vector-origin.files`; `apps/vector-origin/brave-origin/update` is
-    followed by the publish workflow from the update workflow. The GPUI fork
-    (`coffeecode3d/gpui`, branch `vector-origin`) is cloned beside the build
-    where `apps/vector-origin/Cargo.toml`'s relative path expects it.
+    followed by the publish workflow from the update workflow. GPUI
+    (`denialwm/gpui` main, which now carries the Denial status-bar insets
+    commit) is cloned beside the build where `apps/vector-origin/Cargo.toml`'s
+    relative path expects it; `Cargo.lock` is kept in step with it.
   - The package's `pkgver` is `0.6.0.<Brave Origin version>`, and CI uses the
     workflow run number as `pkgrel`, so every publish (a new engine release or
     an app change) is a newer package that `pacman -Syu` picks up. The app

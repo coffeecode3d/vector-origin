@@ -56,11 +56,10 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb-randr0-dev libxcb-xfixes0-dev
 
-      - name: Fetch the GPUI fork Vector Origin builds against
+      - name: Fetch GPUI, the UI toolkit Vector Origin builds against
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch vector-origin \
-            https://github.com/coffeecode3d/gpui.git "$HOME/gpui"
+          git clone --depth 1 https://github.com/denialwm/gpui.git "$HOME/gpui"
           # apps/vector-origin/Cargo.toml resolves GPUI five directories up.
           test "$(realpath "$GITHUB_WORKSPACE/apps/vector-origin/../../../../../gpui")" = "$HOME/gpui"
 
